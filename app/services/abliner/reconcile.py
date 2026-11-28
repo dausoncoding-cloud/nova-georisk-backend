@@ -3,11 +3,13 @@
 Open intents (created, pending, pending_unknown) older than ABLINER_RECONCILE_MIN_AGE_MINUTES (3) are looked up
 at Abliner by our reference (customer_reference), falling back to the intent's Idempotency-Key, then (fix round
 r6, item 4) to ?id=<abliner_tx_id> when we have one, at most 50 per run (Abliner allows 120 reads a minute).
-- only our own deposit is used (fix round r6.1, item 2): its customer_reference equals ours, or it carries no
-  reference and its id is the intent's abliner_tx_id, and its type, when present, is "deposit". Anything else
-  Abliner returns (security review M3: a reference-less deposit of a common amount is not this payment; a
-  withdrawal; another reference) is never handed to settlement and never credited: the intent stays open and
-  expires normally, and the Integrations status records "reconcile_foreign_items";
+- only our own transaction is used (fix round r6.1, item 2): its customer_reference equals ours, or it carries no
+  reference and its id is the intent's abliner_tx_id. Anything else Abliner returns (security review M3: a
+  reference-less deposit of a common amount is not this payment; another reference) is never handed to
+  settlement and never credited: the intent stays open and expires normally, and the Integrations status records
+  "reconcile_foreign_items";
+- ours with a type that is present and not "deposit" (case-insensitive, trimmed; a withdrawal, "mobile_deposit",
+  ...) -> review with the type in the reason, no credits (fix round r6.2, item 1); a missing type is accepted;
 - completed -> settle (settlement.apply; a late result for an expired intent goes to review there);
 - failed -> failed;
 - no result (pending, unknown, or not found) and older than ABLINER_INTENT_EXPIRY_MINUTES (30) -> expired.
@@ -44,11 +46,8 @@ class Report:
 
 
 def _ours(intent: PaymentIntent, item: dict) -> bool:
-    """r6.1 item 2: only this intent's own deposit. Its customer_reference equals ours, or it carries no reference
-    and its id is the intent's abliner_tx_id; a type, when present, must be "deposit"."""
-    kind = item.get("type")
-    if kind is not None and kind != "deposit":
-        return False
+    """r6.1 item 2: this intent's own transaction. Its customer_reference equals ours, or it carries no reference
+    and its id is the intent's abliner_tx_id (the type is judged separately, see _pick)."""
     reference = item.get("customer_reference")
     if reference:
         return reference == intent.reference
@@ -56,12 +55,14 @@ def _ours(intent: PaymentIntent, item: dict) -> bool:
 
 
 def _pick(intent: PaymentIntent, items: list[dict]) -> dict | None:
-    """Our own deposit (our reference first, then our Abliner id with no reference), else None: anything else
-    Abliner returns is never handed to settlement, so the intent stays open and expires normally (r6.1 item 2;
-    the "first returned item" fallback is gone)."""
+    """Our own transaction, else None: anything that is not ours is never handed to settlement, so the intent stays
+    open and expires normally (r6.1 item 2; the "first returned item" fallback is gone). Among ours, one with an
+    unexpected type (present, not "deposit" case-insensitively after trimming) comes first, so it goes to review and
+    is never silent (r6.2 item 1); otherwise our reference first, then our Abliner id with no reference."""
     own = [item for item in items if _ours(intent, item)]
+    odd = [item for item in own if settlement.unexpected_type(item.get("type")) is not None]
     by_reference = [item for item in own if item.get("customer_reference")]
-    return (by_reference or own or [None])[0]
+    return (odd or by_reference or own or [None])[0]
 
 
 def _lookup(client: AblinerClient, intent: PaymentIntent) -> tuple[settlement.Remote | None, bool]:
@@ -83,7 +84,8 @@ def _lookup(client: AblinerClient, intent: PaymentIntent) -> tuple[settlement.Re
         amount=amount, amount_problem=problem, currency=item.get("currency"),
         reference=str(item.get("customer_reference") or "")[:80] or None,
         provider_reference=str(item.get("provider_reference") or "")[:120] or None,
-        completed_at=_time(item.get("completed_at")), source="reconciliation"), foreign
+        completed_at=_time(item.get("completed_at")), source="reconciliation",
+        unexpected_type=settlement.unexpected_type(item.get("type"))), foreign
 
 
 def run(db: Session, client: AblinerClient, *, apply: bool, now: datetime | None = None) -> Report:
@@ -113,7 +115,9 @@ def run(db: Session, client: AblinerClient, *, apply: bool, now: datetime | None
                 db.commit() if apply else db.rollback()
                 continue
         status = (remote.status if remote else "").lower()
-        if status in {"completed", "failed"}:
+        if remote is not None and remote.unexpected_type is not None:  # r6.2 item 1: ours, not a deposit -> review
+            outcome = settlement.apply(db, intent.id, remote) if apply else "would_review"
+        elif status in {"completed", "failed"}:
             outcome = settlement.apply(db, intent.id, remote) if apply else f"would_{status}"
         elif expired:
             outcome = settlement.expire(db, intent.id) if apply else "would_expire"

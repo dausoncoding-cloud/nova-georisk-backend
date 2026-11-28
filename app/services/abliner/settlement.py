@@ -10,6 +10,8 @@ Under the intent row lock:
 - the amount is data.amount (whole shillings); without it, data.amount_cents / 100 when that divides evenly. Both
   present and disagreeing, or neither usable -> "review" with the reason, no credits (fix round r6, item 1); above
   TZS 3,000,000, Abliner's maximum, -> "review", never stored (r6.1, item 1);
+- a transaction of ours whose type is present and is not "deposit" (case-insensitive, trimmed) -> "review" with
+  the type in the reason, no credits; on a completed payment also an `abliner.alert` (r6.2, item 1);
 - any mismatch, or a "completed" arriving for an intent already expired or failed -> "review", no credits;
 - remote "failed" -> failed, no credits;
 - a completed intent hearing anything but "completed" or an in-progress status (a reversal, refund, failure or an
@@ -49,6 +51,16 @@ class Remote:
     source: str = "webhook"          # webhook, reconciliation, operator
     event: str | None = None         # the webhook's event name, when there is one
     amount_problem: str | None = None  # why the reported amount cannot be used (see amount_of); never credited
+    unexpected_type: str | None = None  # r6.2 item 1: the reported type when present and not "deposit" (cut to 30)
+
+
+def unexpected_type(value) -> str | None:
+    """Fix round r6.2, item 1: None for a deposit (case-insensitive, trimmed) or a missing type; otherwise the type
+    as reported, trimmed and cut to 30 characters, for the review reason."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    return None if text.lower() == "deposit" else text[:30]
 
 
 # Fix round r6.1, item 1: Abliner's documented maximum per transaction (the same as intents.GATEWAY_MAX). Anything
@@ -161,6 +173,14 @@ def apply(db: Session, intent_id: uuid.UUID, remote: Remote) -> str:
     intent = _lock(db, intent_id)
     if intent is None:
         return "unchanged"
+    if remote.unexpected_type is not None:  # r6.2 item 1: ours, but not a deposit: never credited, never silent
+        if intent.status == "review" or not belongs_to(intent, remote):
+            return "already" if intent.status == "review" else "unchanged"
+        what = f"Abliner reported a transaction of type '{remote.unexpected_type}' for this payment, not a deposit"
+        if intent.status == "completed":
+            return _alert(db, intent, f"{what}, after the payment was completed and credited. Check it in the console.",
+                          remote)
+        return _review(db, intent, f"{what}; nothing was credited.", remote)
     status = (remote.status or "").lower()
     if intent.status == "completed":
         if status in QUIET_AFTER_COMPLETED:

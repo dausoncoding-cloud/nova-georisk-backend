@@ -849,10 +849,11 @@ def _withdrawal(intent, event="withdrawal.completed", data_type="withdrawal"):
     ("withdrawal.completed", "withdrawal"),     # a payout carrying our reference
     ("withdrawal.completed", "deposit"),        # contradictory: the event name decides
     ("withdrawal.failed", "withdrawal"),
-    ("transaction.completed", "withdrawal"),    # the type decides
+    # ("transaction.completed", "withdrawal") with our reference was here until fix round r6.2, item 1: an event of
+    # ours with an unexpected type is no longer silent, it goes to review with no credit; that case (with its
+    # no-settle and no-credit assertions) is now test_r62_1_webhook_type_handling[transaction-withdrawal-type].
     ("transaction.completed", None),            # no type: not known to be a deposit
-], ids=["withdrawal-completed", "withdrawal-event-deposit-type", "withdrawal-failed", "transaction-withdrawal-type",
-        "no-type"])
+], ids=["withdrawal-completed", "withdrawal-event-deposit-type", "withdrawal-failed", "no-type"])
 def test_r6_3_non_deposit_events_are_stored_ignored_and_never_settle(client, db_session, event, data_type):
     t = _tenant(db_session, f"abw-r6-wd-{uuid.uuid4().hex[:6]}")
     intent = _intent(db_session, t)
@@ -976,11 +977,15 @@ def _foreign(intent, case):
         item.update(customer_reference=None, id=intent.abliner_tx_id, type="withdrawal")
     elif case == "our-reference-other-type":
         item["type"] = "payout"
+    elif case == "other-reference-odd-type":
+        item.update(customer_reference="NOVA-SOMEONE", type="mobile_deposit")
     return item
 
 
-R61_FOREIGN = ["other-reference", "no-reference-other-id", "our-reference-withdrawal",
-               "our-id-no-reference-withdrawal", "our-reference-other-type"]
+# Fix round r6.2, item 1: "our-reference-withdrawal", "our-id-no-reference-withdrawal" and "our-reference-other-type"
+# were here until r6.2. They are ours with an unexpected type, which is no longer left to expire silently: they
+# now go to review with no credit (test_r62_1_reconcile_type_handling, which keeps their no-credit assertions).
+R61_FOREIGN = ["other-reference", "no-reference-other-id", "other-reference-odd-type"]
 
 
 @pytest.mark.parametrize("case", R61_FOREIGN)
@@ -1013,3 +1018,105 @@ def test_r61_2_our_own_deposit_still_settles(db_session, case):
     assert reconcile.run(db_session, remote.client(), apply=True).counts == {"settled": 1}
     db_session.refresh(intent)
     assert intent.status == "completed" and len(_payments(db_session, intent)) == 1 and _credits(db_session, intent) == 10
+
+
+# --- Fix round r6.2, item 1: an unexpected type on a transaction of ours is never silent -------------------------
+
+def _assert_type_review(client, db, intent, shown):
+    """Review with no credit, the type value (cut to 30 characters) in the reason and in the review queue."""
+    db.expire_all()
+    intent = db.get(PaymentIntent, intent.id)
+    assert intent.status == "review" and intent.payment_id is None, (intent.status, intent.review_reason)
+    assert f"type '{shown}'" in intent.review_reason, intent.review_reason
+    assert not _payments(db, intent) and _credits(db, intent) == 0
+    assert db.query(PlatformAudit).filter_by(action="abliner.review", target_id=str(intent.id)).count() == 1
+    queue = client.get("/api/v1/platform-admin/mobile-payments", headers=_admin(db).headers).json()
+    assert {item["id"]: item["review_reason"] for item in queue["items"]}.get(str(intent.id)) == intent.review_reason
+
+
+LONG_TYPE = "deposit_" + "x" * 40   # 48 characters; the reason shows the first 30
+
+
+# (name, event, data.type, which reference, expected outcome, the type as shown in the reason)
+R62_WEBHOOK = [
+    ("capital-deposit", "transaction.completed", "Deposit", "ours", "settled", None),
+    ("padded-deposit", "transaction.completed", " deposit ", "ours", "settled", None),
+    ("mobile-deposit", "transaction.completed", "mobile_deposit", "ours", "review", "mobile_deposit"),
+    ("transaction-withdrawal-type", "transaction.completed", "withdrawal", "ours", "review", "withdrawal"),
+    ("long-type", "transaction.completed", LONG_TYPE, "ours", "review", LONG_TYPE[:30]),
+    ("our-id-no-reference-odd-type", "transaction.completed", "payout", "our-id", "review", "payout"),
+    ("withdrawal-event-our-reference", "withdrawal.completed", "withdrawal", "ours", "ignored", None),
+    ("foreign-reference-odd-type", "transaction.completed", "mobile_deposit", "foreign", "ignored", None),
+]
+
+
+@pytest.mark.parametrize("name,event,data_type,which,expected,shown", R62_WEBHOOK, ids=[c[0] for c in R62_WEBHOOK])
+def test_r62_1_webhook_type_handling(client, db_session, name, event, data_type, which, expected, shown):
+    t = _tenant(db_session, f"abw-r62w-{name}")
+    intent = _intent(db_session, t)
+    payload = _event(intent, event=event)
+    payload["data"]["type"] = data_type
+    if which == "our-id":
+        payload["data"].update(customer_reference=None, id=intent.abliner_tx_id)
+    elif which == "foreign":
+        payload["data"]["customer_reference"] = "NOVA-SOMEONE"
+    assert _send(client, payload).json() == {"status": "ok"}
+    assert db_session.get(AblinerWebhookEvent, payload["id"]).outcome == expected
+    db_session.refresh(intent)
+    if expected == "settled":
+        assert intent.status == "completed" and len(_payments(db_session, intent)) == 1 and _credits(db_session, intent) == 10
+    elif expected == "review":
+        _assert_type_review(client, db_session, intent, shown)
+        assert len(shown) <= 30 and (shown != LONG_TYPE[:30] or LONG_TYPE[:31] not in intent.review_reason)
+    else:  # not ours, or a withdrawal.* event: ignored, the payment untouched
+        assert intent.status == "pending" and intent.review_reason is None and intent.payment_id is None
+        assert not _payments(db_session, intent) and _credits(db_session, intent) == 0
+
+
+def test_r62_1_an_odd_type_on_a_completed_payment_raises_an_alert_and_keeps_the_credits(client, db_session):
+    t = _tenant(db_session, "abw-r62w-done")
+    intent = _intent(db_session, t)
+    assert _send(client, _event(intent)).json() == {"status": "ok"}
+    payload = _event(intent)
+    payload["data"]["type"] = "reversal"
+    assert _send(client, payload).json() == {"status": "ok"}
+    db_session.expire_all()
+    intent = db_session.get(PaymentIntent, intent.id)
+    assert intent.status == "review" and "type 'reversal'" in intent.review_reason
+    assert len(_payments(db_session, intent)) == 1 and _credits(db_session, intent) == 10  # nothing added or taken
+    assert db_session.query(PlatformAudit).filter_by(action="abliner.alert", target_id=str(intent.id)).count() == 1
+
+
+# (name, the item Abliner returns, expected outcome, the type as shown in the reason)
+R62_RECONCILE = [
+    ("capital-deposit", {"type": "Deposit"}, "settled", None),
+    ("padded-deposit", {"type": " deposit "}, "settled", None),
+    ("mobile-deposit", {"type": "mobile_deposit"}, "review", "mobile_deposit"),
+    ("our-reference-withdrawal", {"type": "withdrawal"}, "review", "withdrawal"),
+    ("our-reference-other-type", {"type": "payout"}, "review", "payout"),
+    ("our-id-no-reference-withdrawal", {"type": "withdrawal", "customer_reference": None, "id": "OUR_ID"}, "review",
+     "withdrawal"),
+    ("long-type", {"type": LONG_TYPE}, "review", LONG_TYPE[:30]),
+    ("foreign-reference-odd-type", {"type": "mobile_deposit", "customer_reference": "NOVA-SOMEONE"}, "unchanged", None),
+]
+
+
+@pytest.mark.parametrize("name,fields,expected,shown", R62_RECONCILE, ids=[c[0] for c in R62_RECONCILE])
+def test_r62_1_reconcile_type_handling(client, db_session, name, fields, expected, shown):
+    t = _tenant(db_session, f"abw-r62r-{name}")
+    intent = _intent(db_session, t, age_minutes=5)
+    item = {**_remote_item(intent, "completed"), **fields}
+    if item["id"] == "OUR_ID":
+        item["id"] = intent.abliner_tx_id
+    remote = Remote()
+    remote.items = {intent.reference: [item]}
+    assert reconcile.run(db_session, remote.client(), apply=True).counts == {expected: 1}
+    db_session.refresh(intent)
+    if expected == "settled":
+        assert intent.status == "completed" and len(_payments(db_session, intent)) == 1 and _credits(db_session, intent) == 10
+    elif expected == "review":
+        _assert_type_review(client, db_session, intent, shown)
+    else:  # not ours: stays open, recorded as foreign, never credited
+        assert intent.status == "pending" and intent.review_reason is None and intent.payment_id is None
+        assert db_session.get(IntegrationStatus, "abliner").last_error_code == "reconcile_foreign_items"
+        assert not _payments(db_session, intent) and _credits(db_session, intent) == 0
