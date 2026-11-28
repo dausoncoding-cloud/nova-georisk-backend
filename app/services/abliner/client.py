@@ -118,9 +118,11 @@ class AblinerClient:
         return Deposit(id=str(data["id"])[:80] if data.get("id") else None, status=str(data.get("status") or "pending"),
                        replay=bool(data.get("idempotent_replay") or payload.get("idempotent_replay")))
 
-    def transactions(self, *, customer_reference: str | None = None, idempotency_key: str | None = None) -> list[dict]:
+    def transactions(self, *, customer_reference: str | None = None, idempotency_key: str | None = None,
+                     transaction_id: str | None = None) -> list[dict]:
         params = {key: value for key, value in (("customer_reference", customer_reference),
-                                                 ("idempotency_key", idempotency_key)) if value}
+                                                 ("idempotency_key", idempotency_key),
+                                                 ("id", transaction_id)) if value}
         payload = self._request("GET", "/transactions", params={**params, "limit": 10})
         data = payload.get("data")
         return [item for item in data if isinstance(item, dict)] if isinstance(data, list) else []

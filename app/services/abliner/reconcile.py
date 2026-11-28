@@ -1,8 +1,10 @@
 """Reconciliation (plan §5): the safety net for webhooks (Abliner retries them only twice).
 
 Open intents (created, pending, pending_unknown) older than ABLINER_RECONCILE_MIN_AGE_MINUTES (3) are looked up
-at Abliner by our reference (customer_reference), falling back to the intent's Idempotency-Key, at most 50 per
-run (Abliner allows 120 reads a minute):
+at Abliner by our reference (customer_reference), falling back to the intent's Idempotency-Key, then (fix round
+r6, item 4) to ?id=<abliner_tx_id> when we have one, at most 50 per run (Abliner allows 120 reads a minute). From
+the id lookup only a transaction whose id is ours is used, and one whose customer_reference is not ours is
+never settled (settlement sends a reported result to review):
 - the transaction used is the one with our reference, else the one whose id is the intent's abliner_tx_id; any
   other transaction Abliner returns is handed to settlement, which sends a reported result to review and never
   credits it (security review M3: a reference-less deposit of a common amount is not this payment);
@@ -60,6 +62,10 @@ def _lookup(client: AblinerClient, intent: PaymentIntent) -> settlement.Remote |
     items = client.transactions(customer_reference=intent.reference)
     if not items:
         items = client.transactions(idempotency_key=intent.idempotency_key)
+    if not items and intent.abliner_tx_id:
+        # r6-4: only our own id counts, even if Abliner ignored the filter and returned other transactions.
+        items = [item for item in client.transactions(transaction_id=intent.abliner_tx_id)
+                 if str(item.get("id") or "") == intent.abliner_tx_id]
     item = _pick(intent, items)
     if item is None:
         return None

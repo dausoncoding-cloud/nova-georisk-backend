@@ -808,3 +808,73 @@ def test_r6_3_a_withdrawal_never_touches_a_completed_payment(client, db_session)
     assert intent.status == "completed" and intent.review_reason is None and len(_payments(db_session, intent)) == 1
     assert db_session.query(PlatformAudit).filter(PlatformAudit.action.in_(["abliner.review", "abliner.alert"]),
                                                   PlatformAudit.target_id == str(intent.id)).count() == 0
+
+
+# --- Fix round r6, item 4: reconcile falls back to ?id=<abliner_tx_id> ------------------------------------------
+
+class ByIdRemote:
+    """Abliner's GET /transactions by customer_reference, idempotency_key or id; records each query."""
+
+    def __init__(self, by_id=None, ignore_id_filter=None):
+        self.by_id, self.ignore_id_filter, self.queries = by_id or {}, ignore_id_filter, []
+
+    def handler(self, request):
+        params = {key: value for key, value in request.url.params.items() if key != "limit"}
+        self.queries.append(params)
+        if "id" in params:
+            items = self.ignore_id_filter if self.ignore_id_filter is not None else self.by_id.get(params["id"], [])
+        else:
+            items = []  # neither our reference nor our Idempotency-Key finds anything
+        return httpx.Response(200, json={"status": "success", "data": items})
+
+    def client(self):
+        return AblinerClient(transport=httpx.MockTransport(self.handler))
+
+
+def _by_id_item(intent, reference, tx_id=None, status="completed"):
+    return {"id": tx_id or intent.abliner_tx_id, "type": "deposit", "status": status, "amount": intent.amount,
+            "currency": "TZS", "customer_reference": reference, "completed_at": "2026-11-21T08:00:00Z"}
+
+
+@pytest.mark.parametrize("case", ["our-reference", "no-reference"])
+def test_r6_4_reconcile_finds_our_transaction_by_abliner_id(db_session, case):
+    t = _tenant(db_session, f"abw-r6-id-{case}")
+    intent = _intent(db_session, t, age_minutes=5)
+    remote = ByIdRemote(by_id={intent.abliner_tx_id: [
+        _by_id_item(intent, intent.reference if case == "our-reference" else None)]})
+    assert reconcile.run(db_session, remote.client(), apply=True).counts == {"settled": 1}
+    assert remote.queries == [{"customer_reference": intent.reference}, {"idempotency_key": intent.idempotency_key},
+                              {"id": intent.abliner_tx_id}]
+    db_session.refresh(intent)
+    assert intent.status == "completed" and len(_payments(db_session, intent)) == 1 and _credits(db_session, intent) == 10
+
+
+def test_r6_4_an_id_match_with_another_reference_never_settles(db_session):
+    t = _tenant(db_session, "abw-r6-id-other")
+    intent = _intent(db_session, t, age_minutes=5)
+    remote = ByIdRemote(by_id={intent.abliner_tx_id: [_by_id_item(intent, "NOVA-SOMEONE")]})
+    assert reconcile.run(db_session, remote.client(), apply=True).counts == {"review": 1}
+    assert remote.queries[-1] == {"id": intent.abliner_tx_id}
+    db_session.refresh(intent)
+    assert intent.status == "review" and "not this payment's" in intent.review_reason
+    assert intent.payment_id is None and not _payments(db_session, intent) and _credits(db_session, intent) == 0
+
+
+def test_r6_4_an_ignored_id_filter_never_hands_over_someone_elses_transaction(db_session):
+    t = _tenant(db_session, "abw-r6-id-ignored")
+    intent = _intent(db_session, t, age_minutes=5)
+    stranger = _by_id_item(intent, None, tx_id="tx_someone_else")  # same amount, no reference, another id
+    remote = ByIdRemote(ignore_id_filter=[stranger])
+    assert reconcile.run(db_session, remote.client(), apply=True).counts == {"unchanged": 1}
+    db_session.refresh(intent)
+    assert intent.status == "pending" and intent.review_reason is None and not _payments(db_session, intent)
+
+
+def test_r6_4_no_id_query_without_an_abliner_id(db_session):
+    t = _tenant(db_session, "abw-r6-id-none")
+    intent = _intent(db_session, t, age_minutes=5)
+    intent.abliner_tx_id = None
+    db_session.commit()
+    remote = ByIdRemote()
+    assert reconcile.run(db_session, remote.client(), apply=True).counts == {"unchanged": 1}
+    assert remote.queries == [{"customer_reference": intent.reference}, {"idempotency_key": intent.idempotency_key}]
