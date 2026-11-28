@@ -66,13 +66,6 @@ def verify(raw_body: bytes, headers, *, now: float | None = None) -> None:
         raise Rejected(401, "invalid_signature")
 
 
-def _int(value) -> int | None:
-    try:
-        return int(value) if value is not None and not isinstance(value, bool) else None
-    except (TypeError, ValueError):
-        return None
-
-
 def _time(value) -> datetime | None:
     try:
         return datetime.fromisoformat(str(value).replace("Z", "+00:00")) if value else None
@@ -83,15 +76,17 @@ def _time(value) -> datetime | None:
 def _remote(payload: dict) -> tuple[str | None, settlement.Remote]:
     event = str(payload.get("event") or "")[:60] or None
     if event == "checkout.paid":  # documented only in Abliner's Checkout section; accepted, never relied on
+        amount, problem = settlement.amount_of(payload)
         return event, settlement.Remote(status="completed", tx_id=str(payload.get("id") or "")[:80] or None,
-                                        amount=_int(payload.get("amount")), currency=payload.get("currency"),
+                                        amount=amount, amount_problem=problem, currency=payload.get("currency"),
                                         reference=str(payload.get("reference") or "")[:80] or None,
                                         completed_at=_time(payload.get("paid_at")), event=event)
     data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
     remote_status = str(data.get("status") or ("completed" if event == "transaction.completed" else
                                                "failed" if event == "transaction.failed" else ""))[:30]
+    amount, problem = settlement.amount_of(data)
     return event, settlement.Remote(
-        status=remote_status, tx_id=str(data.get("id") or "")[:80] or None, amount=_int(data.get("amount")),
+        status=remote_status, tx_id=str(data.get("id") or "")[:80] or None, amount=amount, amount_problem=problem,
         currency=data.get("currency"), reference=str(data.get("customer_reference") or "")[:80] or None,
         provider_reference=str(data.get("provider_reference") or "")[:120] or None,
         completed_at=_time(data.get("completed_at")), event=event)

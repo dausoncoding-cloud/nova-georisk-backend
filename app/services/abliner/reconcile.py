@@ -24,7 +24,7 @@ from app.core.config import get_settings
 from app.models.abliner import OPEN_STATUSES, PaymentIntent
 from app.services.abliner import settlement
 from app.services.abliner.client import AblinerClient, AblinerError
-from app.services.abliner.webhooks import _int, _time
+from app.services.abliner.webhooks import _time
 from app.services.integrations import status as integration_status
 
 logger = logging.getLogger(__name__)
@@ -63,9 +63,10 @@ def _lookup(client: AblinerClient, intent: PaymentIntent) -> settlement.Remote |
     item = _pick(intent, items)
     if item is None:
         return None
+    amount, problem = settlement.amount_of(item)  # fix round r6, item 1: the same rule as the webhook
     return settlement.Remote(
         status=str(item.get("status") or "")[:30], tx_id=str(item.get("id") or "")[:80] or None,
-        amount=_int(item.get("amount")), currency=item.get("currency"),
+        amount=amount, amount_problem=problem, currency=item.get("currency"),
         reference=str(item.get("customer_reference") or "")[:80] or None,
         provider_reference=str(item.get("provider_reference") or "")[:120] or None,
         completed_at=_time(item.get("completed_at")), source="reconciliation")

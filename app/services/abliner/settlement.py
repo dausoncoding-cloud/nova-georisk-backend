@@ -7,6 +7,8 @@ Under the intent row lock:
 - the remote transaction must be this intent's (security review M3): its customer_reference equals our reference,
   or, when it carries no reference, its id equals the intent's abliner_tx_id. Anything else that reports a result
   -> "review", no credits;
+- the amount is data.amount (whole shillings); without it, data.amount_cents / 100 when that divides evenly. Both
+  present and disagreeing, or neither usable -> "review" with the reason, no credits (fix round r6, item 1);
 - any mismatch, or a "completed" arriving for an intent already expired or failed -> "review", no credits;
 - remote "failed" -> failed, no credits;
 - a completed intent hearing anything but "completed" or an in-progress status (a reversal, refund, failure or an
@@ -22,6 +24,7 @@ import logging
 import uuid
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
+from decimal import Decimal, InvalidOperation
 
 from sqlalchemy.orm import Session
 
@@ -44,6 +47,45 @@ class Remote:
     completed_at: datetime | None = None
     source: str = "webhook"          # webhook, reconciliation, operator
     event: str | None = None         # the webhook's event name, when there is one
+    amount_problem: str | None = None  # why the reported amount cannot be used (see amount_of); never credited
+
+
+def _whole(value) -> int | None:
+    """A whole number from an int, an integral float or a decimal string; anything else is None."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    try:
+        number = Decimal(str(value).strip())
+    except (InvalidOperation, ValueError):
+        return None
+    return int(number) if number.is_finite() and number == number.to_integral_value() else None
+
+
+def amount_of(data: dict) -> tuple[int | None, str | None]:
+    """Fix round r6, item 1: the amount Abliner reports, in shillings, for reconciliation and webhooks alike.
+    Returns (amount, None) when it can be used, else (None, the reason it goes to review).
+    - data.amount is used when present;
+    - otherwise data.amount_cents / 100, only when it divides evenly;
+    - both present must agree; neither present (or usable) is never assumed."""
+    raw_amount, raw_cents = data.get("amount"), data.get("amount_cents")
+    amount, cents = _whole(raw_amount), _whole(raw_cents)
+    if raw_amount is not None and amount is None:
+        return None, f"amount {str(raw_amount)[:30]!r} is not a whole number of shillings"
+    if raw_cents is not None and (cents is None or cents % 100):
+        if amount is None:
+            return None, f"amount_cents {str(raw_cents)[:30]!r} is not a whole number of shillings"
+        return None, f"amount {amount} disagrees with amount_cents {str(raw_cents)[:30]}"
+    if amount is not None and cents is not None:
+        if cents // 100 != amount:
+            return None, f"amount {amount} disagrees with amount_cents {cents}"
+        return amount, None
+    if amount is not None:
+        return amount, None
+    if cents is not None:
+        return cents // 100, None
+    return None, "no amount reported"
 
 
 # What a completed intent may still hear without anyone looking (late or repeated deliveries).
@@ -130,14 +172,16 @@ def apply(db: Session, intent_id: uuid.UUID, remote: Remote) -> str:
         logger.info("Abliner payment failed intent=%s abliner=%s", intent.id, remote.tx_id or intent.abliner_tx_id)
         return "failed"
     problems = []
-    if remote.amount is not None and int(remote.amount) != intent.amount:
+    if remote.amount_problem:
+        problems.append(remote.amount_problem)
+    elif remote.amount is not None and int(remote.amount) != intent.amount:
         problems.append(f"amount {remote.amount} instead of {intent.amount}")
     currency = str(remote.currency or "").strip().upper()
     if not currency:  # security review round 4, item 4: a missing currency is never assumed to be TZS
         problems.append("no currency reported")
     elif currency != intent.currency:
         problems.append(f"currency {remote.currency} instead of {intent.currency}")
-    if remote.amount is None:
+    if remote.amount is None and not remote.amount_problem:
         problems.append("no amount reported")
     if problems:
         return _review(db, intent, "Abliner completed payment does not match: " + "; ".join(problems) + ".", remote)

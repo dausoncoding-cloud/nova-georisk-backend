@@ -692,3 +692,68 @@ def test_r5_3_a_failed_retry_never_overwrites_an_outcome_another_delivery_settle
     assert db_session.get(PaymentIntent, intent.id).status == "completed"
     assert _send(client, payload).json() == {"status": "duplicate"}
     assert len(_payments(db_session, intent)) == 1 and _credits(db_session, intent) == 10 and calls["n"] == 3
+
+
+# --- Fix round r6, item 1: data.amount, else amount_cents / 100 when it divides evenly ------------------------
+
+# (name, fields of the Abliner transaction for an intent of TZS 100,000, expected outcome, reason fragment)
+R6_AMOUNTS = [
+    ("only-amount", {"amount": 100_000}, "settled", None),
+    ("only-cents", {"amount_cents": 10_000_000}, "settled", None),
+    ("only-cents-uneven", {"amount_cents": 10_000_050}, "review", "amount_cents '10000050' is not a whole number"),
+    ("both-equal", {"amount": 100_000, "amount_cents": 10_000_000}, "settled", None),
+    ("both-different", {"amount": 100_000, "amount_cents": 1_000_000}, "review",
+     "amount 100000 disagrees with amount_cents 1000000"),
+    ("neither", {}, "review", "no amount reported"),
+]
+
+
+def _with_amounts(data: dict, fields: dict) -> dict:
+    data = {key: value for key, value in data.items() if key not in {"amount", "amount_cents"}}
+    return {**data, **fields}
+
+
+def _assert_r6_amount(db, intent, expected, why):
+    db.refresh(intent)
+    if expected == "settled":
+        assert intent.status == "completed" and len(_payments(db, intent)) == 1 and _credits(db, intent) == 10
+    else:
+        assert intent.status == "review" and why in intent.review_reason, intent.review_reason
+        assert intent.payment_id is None and not _payments(db, intent) and _credits(db, intent) == 0
+        assert db.query(PlatformAudit).filter_by(action="abliner.review", target_id=str(intent.id)).count() == 1
+
+
+@pytest.mark.parametrize("name,fields,expected,why", R6_AMOUNTS, ids=[case[0] for case in R6_AMOUNTS])
+def test_r6_1_reconcile_amount_handling(db_session, name, fields, expected, why):
+    t = _tenant(db_session, f"abw-r6a-{name}")
+    intent = _intent(db_session, t, age_minutes=5)
+    remote = Remote()
+    remote.items = {intent.reference: [_with_amounts(_remote_item(intent, "completed"), fields)]}
+    report = reconcile.run(db_session, remote.client(), apply=True)
+    assert report.counts == {expected: 1}
+    _assert_r6_amount(db_session, intent, expected, why)
+
+
+@pytest.mark.parametrize("name,fields,expected,why", R6_AMOUNTS, ids=[case[0] for case in R6_AMOUNTS])
+def test_r6_1_webhook_amount_handling(client, db_session, name, fields, expected, why):
+    t = _tenant(db_session, f"abw-r6w-{name}")
+    intent = _intent(db_session, t)
+    payload = _event(intent)
+    payload["data"] = _with_amounts(payload["data"], fields)
+    assert _send(client, payload).json() == {"status": "ok"}
+    _assert_r6_amount(db_session, intent, expected, why)
+    assert db_session.get(AblinerWebhookEvent, payload["id"]).outcome == expected
+
+
+def test_r6_1_amount_rule():
+    of = settlement.amount_of
+    assert of({"amount": 500}) == (500, None)
+    assert of({"amount": "500"}) == (500, None) and of({"amount": 500.0}) == (500, None)
+    assert of({"amount_cents": 50_000}) == (500, None)
+    assert of({"amount": 500, "amount_cents": 50_000}) == (500, None)
+    assert of({"amount": None, "amount_cents": None}) == (None, "no amount reported")
+    for data in ({"amount_cents": 50_001}, {"amount": 500.5}, {"amount": True}, {"amount": "abc"},
+                 {"amount": 500, "amount_cents": 50_001}, {"amount": 500, "amount_cents": 60_000},
+                 {"amount": 600, "amount_cents": 50_000}, {}):
+        amount, problem = of(data)
+        assert amount is None and problem, data
