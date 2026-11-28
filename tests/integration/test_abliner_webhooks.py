@@ -759,6 +759,77 @@ def test_r6_1_amount_rule():
         assert amount is None and problem, data
 
 
+# --- Fix round r6.1, item 1: an amount beyond Abliner's maximum (TZS 3,000,000) or the BigInteger column ------
+
+R61_HUGE = "__R61_HUGE_AMOUNT__"  # replaced in the raw body, to send a JSON number Python's json.dumps cannot write
+
+R61_AMOUNTS = [
+    ("number-1e20", {"amount": 1e20}),
+    ("string-1e400", {"amount": "1e400"}),
+    ("json-number-1e400", {"amount": R61_HUGE}),            # parsed as float infinity
+    ("bigint-plus-one", {"amount": str(2 ** 63)}),
+    ("one-above-maximum", {"amount": 3_000_001}),
+    ("cents-1e22", {"amount_cents": 10 ** 22}),
+    ("cents-above-maximum", {"amount_cents": 300_000_100}),
+    ("both-huge-and-equal", {"amount": 10 ** 20, "amount_cents": 10 ** 22}),
+]
+
+
+def _send_raw(client, payload):
+    body = json.dumps(payload).encode().replace(f'"{R61_HUGE}"'.encode(), b"1e400")
+    ts = str(int(time.time()))
+    signature = hmac.new(SECRET.encode(), ts.encode() + b"." + body, hashlib.sha256).hexdigest()
+    return client.post(PATH, content=body, headers={"Content-Type": "application/json", "x-webhook-timestamp": ts,
+                                                     "x-webhook-signature": signature, "x-webhook-id": payload["id"]})
+
+
+@pytest.mark.parametrize("name,fields", R61_AMOUNTS, ids=[case[0] for case in R61_AMOUNTS])
+def test_r61_1_a_huge_amount_in_a_signed_webhook_goes_to_review_never_500(client, db_session, name, fields):
+    t = _tenant(db_session, f"abw-r61w-{name}")
+    intent = _intent(db_session, t)
+    payload = _event(intent)
+    payload["data"] = _with_amounts(payload["data"], fields)
+    response = _send_raw(client, payload)
+    assert response.status_code == 200 and response.json() == {"status": "ok"}, response.text
+    db_session.expire_all()
+    stored = db_session.get(AblinerWebhookEvent, payload["id"])
+    assert stored.outcome == "review" and stored.amount is None
+    db_session.refresh(intent)
+    assert intent.status == "review" and intent.payment_id is None, intent.review_reason
+    assert "TZS 3,000,000" in intent.review_reason or "not a whole number" in intent.review_reason, intent.review_reason
+    assert not _payments(db_session, intent) and _credits(db_session, intent) == 0
+
+
+@pytest.mark.parametrize("name,fields", [case for case in R61_AMOUNTS if case[1].get("amount") != R61_HUGE],
+                         ids=[case[0] for case in R61_AMOUNTS if case[1].get("amount") != R61_HUGE])
+def test_r61_1_a_huge_amount_in_reconciliation_goes_to_review(db_session, name, fields):
+    t = _tenant(db_session, f"abw-r61r-{name}")
+    intent = _intent(db_session, t, age_minutes=5)
+    remote = Remote()
+    remote.items = {intent.reference: [_with_amounts(_remote_item(intent, "completed"), fields)]}
+    report = reconcile.run(db_session, remote.client(), apply=True)
+    assert report.counts == {"review": 1}
+    db_session.refresh(intent)
+    assert intent.status == "review" and "TZS 3,000,000" in intent.review_reason, intent.review_reason
+    assert intent.payment_id is None and not _payments(db_session, intent) and _credits(db_session, intent) == 0
+
+
+def test_r61_1_amount_bound_rule():
+    from app.services.abliner import intents
+    assert settlement.REPORTED_MAX == intents.GATEWAY_MAX == 3_000_000
+    of = settlement.amount_of
+    assert of({"amount": 3_000_000}) == (3_000_000, None)            # Abliner's documented maximum is allowed
+    assert of({"amount_cents": 300_000_000}) == (3_000_000, None)
+    assert of({"amount": "3e6"}) == (3_000_000, None)
+    started = time.monotonic()
+    for data in ({"amount": 3_000_001}, {"amount": 1e20}, {"amount": "1e400"}, {"amount": "1e999999999"},
+                 {"amount": -(10 ** 20)}, {"amount": str(2 ** 63)}, {"amount_cents": 300_000_100},
+                 {"amount_cents": "1e999999999"}, {"amount": 10 ** 20, "amount_cents": 10 ** 22}):
+        amount, problem = of(data)
+        assert amount is None and "TZS 3,000,000" in problem, (data, problem)
+    assert time.monotonic() - started < 1  # never builds a giant integer
+
+
 # --- Fix round r6, item 3: only deposits settle -------------------------------------------------------------
 
 def _withdrawal(intent, event="withdrawal.completed", data_type="withdrawal"):
