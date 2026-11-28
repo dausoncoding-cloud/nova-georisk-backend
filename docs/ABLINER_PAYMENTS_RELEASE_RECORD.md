@@ -125,6 +125,29 @@ Test counts (sequential, one suite at a time, 2026-11-28; integration through `d
 
 No failures, no skips added, no assertion weakened. `nginx -t` (nginx:1.27-alpine, throwaway container, stub certificates) passes for `deploy/nginx/production-edge/*.conf` and for the gateway `deploy/nginx/conf.d/*.conf`. OpenAPI regeneration changes nothing on either head. The docs-only commit after these runs changes no code.
 
+### 4.6 Fix round r6 (2026-11-28): reconcile and webhook hardening
+
+Branch `fix/r6-abliner-hardening` off `main` `5e214cb` (r14). Each item is its own commit with tests that fail before and pass after, except where a row says a test is a guard that already passed. No assertion was weakened, and Abliner was never called.
+
+| Item | Change | Commit | Files | Test |
+|---|---|---|---|---|
+| 1 Amount handling | One rule, `settlement.amount_of`, for reconciliation and the webhook. It uses `data.amount`; if that is missing, `amount_cents / 100` only when it divides evenly. If both are present and disagree, or neither is usable (missing, fractional, not a number), the intent goes to review with the reason and gets no credit | `6aa3fed` | `app/services/abliner/settlement.py`, `reconcile.py`, `webhooks.py` | `test_abliner_webhooks.py::test_r6_1_reconcile_amount_handling[*]`, `::test_r6_1_webhook_amount_handling[*]` (amount only, amount_cents only, uneven amount_cents, both equal, both different, neither), `::test_r6_1_amount_rule` |
+| 2 Deposit-create 409s | `409 request_in_progress` is treated as an uncertain outcome: the intent stays `pending_unknown` and reconciliation decides. `409 idempotency_conflict` stays a definite rejection (`failed`, `payment_in_progress`) and writes the audit entry `abliner.idempotency_conflict`. HTTP 200 and 201 are both success (no code change was needed; the tests confirm it). The operator test payment follows the same rules | `6c125f9` | `app/services/abliner/client.py`, `intents.py` | `test_abliner_payments.py::test_r6_2_*` (4), `tests/unit/test_abliner_client.py::test_r6_2_*` (2). The 200/201 tests passed before too, so they only confirm existing behaviour |
+| 3 Deposits only | The webhook stores `withdrawal.*` events, and any event whose `data.type` is not `"deposit"`, with outcome `ignored`; these never settle, review or alert. As a result `checkout.paid` (no `data.type`) is now always ignored | `2e20e7e` | `app/services/abliner/webhooks.py`, `docs/ABLINER_PAYMENTS_PLAN.md` | `test_abliner_webhooks.py::test_r6_3_non_deposit_events_are_stored_ignored_and_never_settle[*]` (5, including a `withdrawal.completed` carrying our reference), `::test_r6_3_a_withdrawal_never_touches_a_completed_payment` |
+| 4 Lookup by Abliner id | When the reference and idempotency-key lookups return nothing and the intent has an `abliner_tx_id`, reconciliation tries `GET /transactions?id=<abliner_tx_id>`. It keeps only items whose `id` equals ours; settlement then refuses an id match that carries someone else's reference (it goes to review) | `7890b92` | `app/services/abliner/client.py`, `reconcile.py` | `test_abliner_webhooks.py::test_r6_4_reconcile_finds_our_transaction_by_abliner_id[*]`, `::test_r6_4_an_id_match_with_another_reference_never_settles`. Guard tests that already passed before: `::test_r6_4_an_ignored_id_filter_never_hands_over_someone_elses_transaction`, `::test_r6_4_no_id_query_without_an_abliner_id` |
+
+Test counts at `7890b92` (sequential, one suite at a time, 2026-11-28; integration through `docker-compose.test.yml up`: seed, upgrade to head, `verify_phase05_schema.py`, then pytest):
+
+| Unit OFF | Unit ON | Integration OFF | Integration ON | Migration round trip |
+|---|---|---|---|---|
+| 1434 passed | 1434 passed | 509 passed | 509 passed | head `e8a0c2d4f6b1` → `f3b5d7e9a1c4` → `d7f9b1c3e5a8` (`phone_sha256` present) → `c5e7a9b1d3f6` (`payment_intents` absent) → head; schema verified both ways; one head |
+
+Known and left as they were (outside the r6 scope, for the reviewer):
+- Reconciliation does not filter withdrawal-type items out of `GET /transactions` results. A withdrawal carrying our reference still goes through settlement's ownership and amount checks; it is the same gap as item 3, on the reconciliation side.
+- `reconcile._pick` still falls back to `items[0]` when nothing is ours; settlement refuses that item (ownership rule M3).
+
+The docs-only commit that adds this section changes no code.
+
 ### 4.4 Rebase and tests
 
 - First rebase on `origin/main` `3568318` (r11): no textual conflict. Semantic conflicts resolved: M1 above; `e8a0c2d4f6b1` now revises `f3b5d7e9a1c4` (one linear head).
