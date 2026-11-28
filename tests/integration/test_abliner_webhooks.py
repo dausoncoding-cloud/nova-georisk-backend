@@ -401,7 +401,12 @@ def _credits(db, intent):
 
 def test_m3_a_reference_less_completed_deposit_of_a_common_amount_never_credits(db_session):
     """Abliner's idempotency-key fallback returns someone's reference-less completed deposit of the same amount:
-    review, no payment, no credits."""
+    no payment, no credits.
+
+    Fix round r6.1, item 2 changed the expected outcome from "review" to "the intent stays open": reconciliation no
+    longer hands a transaction that is not ours to settlement (the "first returned item" fallback is gone), so
+    there is nothing to review; the intent expires normally and the Integrations status records
+    "reconcile_foreign_items". Every no-credit assertion is kept."""
     t = _tenant(db_session, "abw-m3")
     intent = _intent(db_session, t, age_minutes=5)  # TZS 100,000, the common top-up amount
     remote = Remote()
@@ -409,16 +414,18 @@ def test_m3_a_reference_less_completed_deposit_of_a_common_amount_never_credits(
                 "currency": "TZS", "customer_reference": None, "completed_at": "2026-11-21T08:00:00Z"}
     remote.items = {intent.reference: [], None: [stranger]}  # reference query empty; the fallback returns it
     report = reconcile.run(db_session, remote.client(), apply=True)
-    assert report.counts == {"review": 1}
+    assert report.counts == {"unchanged": 1}  # was {"review": 1} before r6.1 item 2
     db_session.refresh(intent)
-    assert intent.status == "review" and "not this payment's" in intent.review_reason
+    assert intent.status == "pending" and intent.review_reason is None and intent.payment_id is None
+    assert db_session.get(IntegrationStatus, "abliner").last_error_code == "reconcile_foreign_items"
     assert not _payments(db_session, intent) and _credits(db_session, intent) == 0
     # A different, non-empty reference is not ours either.
     other = _intent(db_session, _tenant(db_session, "abw-m3-b"), age_minutes=5)
     remote.items = {other.reference: [], None: [{**stranger, "customer_reference": "NOVA-SOMEONE"}]}
     reconcile.run(db_session, remote.client(), apply=True)
     db_session.refresh(other)
-    assert other.status == "review" and not _payments(db_session, other)
+    assert other.status == "pending" and not _payments(db_session, other)  # was "review" before r6.1 item 2
+    assert _credits(db_session, other) == 0
 
 
 def test_m3_reference_less_transaction_with_our_own_abliner_id_settles(db_session):
@@ -921,13 +928,17 @@ def test_r6_4_reconcile_finds_our_transaction_by_abliner_id(db_session, case):
 
 
 def test_r6_4_an_id_match_with_another_reference_never_settles(db_session):
+    """Fix round r6.1, item 2 changed the expected outcome from "review" to "the intent stays open": an id match
+    whose customer_reference is someone else's is not ours, so reconciliation no longer hands it to settlement.
+    The no-settle and no-credit assertions are kept."""
     t = _tenant(db_session, "abw-r6-id-other")
     intent = _intent(db_session, t, age_minutes=5)
     remote = ByIdRemote(by_id={intent.abliner_tx_id: [_by_id_item(intent, "NOVA-SOMEONE")]})
-    assert reconcile.run(db_session, remote.client(), apply=True).counts == {"review": 1}
+    assert reconcile.run(db_session, remote.client(), apply=True).counts == {"unchanged": 1}  # was {"review": 1}
     assert remote.queries[-1] == {"id": intent.abliner_tx_id}
     db_session.refresh(intent)
-    assert intent.status == "review" and "not this payment's" in intent.review_reason
+    assert intent.status == "pending" and intent.review_reason is None  # was "review" before r6.1 item 2
+    assert db_session.get(IntegrationStatus, "abliner").last_error_code == "reconcile_foreign_items"
     assert intent.payment_id is None and not _payments(db_session, intent) and _credits(db_session, intent) == 0
 
 
@@ -949,3 +960,56 @@ def test_r6_4_no_id_query_without_an_abliner_id(db_session):
     remote = ByIdRemote()
     assert reconcile.run(db_session, remote.client(), apply=True).counts == {"unchanged": 1}
     assert remote.queries == [{"customer_reference": intent.reference}, {"idempotency_key": intent.idempotency_key}]
+
+
+# --- Fix round r6.1, item 2: reconciliation uses only our own deposit; a foreign item is never handed on --------
+
+def _foreign(intent, case):
+    item = _remote_item(intent, "completed")
+    if case == "other-reference":
+        item["customer_reference"] = "NOVA-SOMEONE"
+    elif case == "no-reference-other-id":
+        item.update(customer_reference=None, id="tx_someone_else")
+    elif case == "our-reference-withdrawal":
+        item["type"] = "withdrawal"
+    elif case == "our-id-no-reference-withdrawal":
+        item.update(customer_reference=None, id=intent.abliner_tx_id, type="withdrawal")
+    elif case == "our-reference-other-type":
+        item["type"] = "payout"
+    return item
+
+
+R61_FOREIGN = ["other-reference", "no-reference-other-id", "our-reference-withdrawal",
+               "our-id-no-reference-withdrawal", "our-reference-other-type"]
+
+
+@pytest.mark.parametrize("case", R61_FOREIGN)
+def test_r61_2_a_foreign_item_leaves_the_intent_open_until_it_expires(db_session, case):
+    t = _tenant(db_session, f"abw-r61-f-{case}")
+    intent = _intent(db_session, t, age_minutes=5)
+    remote = Remote()
+    remote.items = {intent.reference: [_foreign(intent, case)]}  # Abliner hands back something that is not ours
+    assert reconcile.run(db_session, remote.client(), apply=True).counts == {"unchanged": 1}
+    db_session.refresh(intent)
+    assert intent.status == "pending" and intent.review_reason is None and intent.payment_id is None
+    assert db_session.query(PlatformAudit).filter_by(action="abliner.review", target_id=str(intent.id)).count() == 0
+    assert db_session.get(IntegrationStatus, "abliner").last_error_code == "reconcile_foreign_items"
+    later = datetime.now(timezone.utc) + timedelta(minutes=30)
+    assert reconcile.run(db_session, remote.client(), apply=True, now=later).counts == {"expired": 1}
+    db_session.refresh(intent)
+    assert intent.status == "expired" and intent.payment_id is None
+    assert not _payments(db_session, intent) and _credits(db_session, intent) == 0
+
+
+@pytest.mark.parametrize("case", ["our-reference-no-type", "our-reference-deposit"])
+def test_r61_2_our_own_deposit_still_settles(db_session, case):
+    t = _tenant(db_session, f"abw-r61-own-{case}")
+    intent = _intent(db_session, t, age_minutes=5)
+    item = _remote_item(intent, "completed")
+    if case == "our-reference-no-type":
+        del item["type"]
+    remote = Remote()
+    remote.items = {intent.reference: [_foreign(intent, "other-reference"), item]}  # ours need not be first
+    assert reconcile.run(db_session, remote.client(), apply=True).counts == {"settled": 1}
+    db_session.refresh(intent)
+    assert intent.status == "completed" and len(_payments(db_session, intent)) == 1 and _credits(db_session, intent) == 10

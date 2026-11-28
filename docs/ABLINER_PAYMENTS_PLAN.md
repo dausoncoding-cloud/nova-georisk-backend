@@ -149,7 +149,7 @@
 
 **Selection:** intents in `pending` / `pending_unknown` older than 3 minutes (`ABLINER_RECONCILE_MIN_AGE_MINUTES`), oldest first. At most 50 per run, well under Abliner's 120 read requests per minute.
 
-**For each intent:** `GET /api/v1/transactions?customer_reference=<ref>`, falling back to `?idempotency_key=`.
+**For each intent:** `GET /api/v1/transactions?customer_reference=<ref>`, falling back to `?idempotency_key=`, then `?id=<abliner_tx_id>` when we have one (fix round r6, item 4). Only **our own deposit** is used (fix round r6.1, item 2): its `customer_reference` equals ours, or it has no reference and its `id` is our `abliner_tx_id`; a `type`, when present, must be `deposit`.
 
 | Remote result | Action |
 |---|---|
@@ -157,6 +157,7 @@
 | `failed` | Mark failed |
 | `pending`, empty or unknown, and the intent is **30 minutes** old or more (`ABLINER_INTENT_EXPIRY_MINUTES`) | `expired` (no credits). The customer sees "not completed within 30 minutes, so nothing was added". |
 | `pending`, empty or unknown, younger | Leave it |
+| Only transactions that are not ours (another reference, a reference-less one with another id, a withdrawal or any other type) | Treated as no result: never handed to settlement, never credited; the intent stays open and expires as above. The Integrations status records `reconcile_foreign_items` |
 | Network or 5xx | Leave it and record the last error; at 30 minutes it expires all the same |
 | A `completed` arriving later for an `expired` or `failed` intent (webhook or reconciliation) | `review`, never a silent credit (owner decision) |
 
