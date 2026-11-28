@@ -2,7 +2,10 @@
 
 Order: secret configured -> timestamp within ±300 s -> hex HMAC-SHA256 over "<timestamp>.<raw body>" keyed with
 ABLINER_WEBHOOK_SECRET, compared in constant time on bytes -> dedupe on the webhook ID -> settle under the
-intent row lock. Nothing is parsed or stored before the signature is verified. Nothing from the request
+intent row lock. Only deposits are settled (fix round r6, item 3): a withdrawal.* event, or any event whose
+data.type is not "deposit" (checkout.paid included: we create no checkouts), is stored with outcome "ignored"
+and never looked up or settled, even when it carries one of our references. Nothing is parsed or stored before
+the signature is verified. Nothing from the request
 (body, headers, phone numbers) is logged; only the webhook, intent and Abliner IDs.
 """
 from __future__ import annotations
@@ -75,7 +78,7 @@ def _time(value) -> datetime | None:
 
 def _remote(payload: dict) -> tuple[str | None, settlement.Remote]:
     event = str(payload.get("event") or "")[:60] or None
-    if event == "checkout.paid":  # documented only in Abliner's Checkout section; accepted, never relied on
+    if event == "checkout.paid":  # Abliner's Checkout section; its fields are stored, but it is never settled (r6-3)
         amount, problem = settlement.amount_of(payload)
         return event, settlement.Remote(status="completed", tx_id=str(payload.get("id") or "")[:80] or None,
                                         amount=amount, amount_problem=problem, currency=payload.get("currency"),
@@ -90,6 +93,14 @@ def _remote(payload: dict) -> tuple[str | None, settlement.Remote]:
         currency=data.get("currency"), reference=str(data.get("customer_reference") or "")[:80] or None,
         provider_reference=str(data.get("provider_reference") or "")[:120] or None,
         completed_at=_time(data.get("completed_at")), event=event)
+
+
+def is_deposit_event(event: str | None, payload: dict) -> bool:
+    """Fix round r6, item 3: never settle on anything but a deposit."""
+    if (event or "").lower().startswith("withdrawal."):
+        return False
+    data = payload.get("data")
+    return isinstance(data, dict) and data.get("type") == "deposit"
 
 
 def _find(db: Session, remote: settlement.Remote) -> tuple[PaymentIntent | None, list[PaymentIntent]]:
@@ -151,6 +162,11 @@ def process(db: Session, raw_body: bytes, headers) -> Outcome:
             return Outcome("duplicate", "duplicate")
         logger.info("Abliner webhook redelivered after a settlement error webhook=%s", webhook_id)
     integration_status.webhook(db, "abliner", event)
+    if not is_deposit_event(event, payload):
+        record.outcome = "ignored"
+        db.commit()
+        logger.info("Abliner webhook ignored, not a deposit webhook=%s event=%s", webhook_id, event)
+        return Outcome("ok", "ignored")
     intent, others = _find(db, remote)
     if intent is None:
         record.outcome = "ignored"

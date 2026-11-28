@@ -757,3 +757,54 @@ def test_r6_1_amount_rule():
                  {"amount": 600, "amount_cents": 50_000}, {}):
         amount, problem = of(data)
         assert amount is None and problem, data
+
+
+# --- Fix round r6, item 3: only deposits settle -------------------------------------------------------------
+
+def _withdrawal(intent, event="withdrawal.completed", data_type="withdrawal"):
+    payload = _event(intent, event=event)
+    payload["data"]["type"] = data_type
+    return payload
+
+
+@pytest.mark.parametrize("event,data_type", [
+    ("withdrawal.completed", "withdrawal"),     # a payout carrying our reference
+    ("withdrawal.completed", "deposit"),        # contradictory: the event name decides
+    ("withdrawal.failed", "withdrawal"),
+    ("transaction.completed", "withdrawal"),    # the type decides
+    ("transaction.completed", None),            # no type: not known to be a deposit
+], ids=["withdrawal-completed", "withdrawal-event-deposit-type", "withdrawal-failed", "transaction-withdrawal-type",
+        "no-type"])
+def test_r6_3_non_deposit_events_are_stored_ignored_and_never_settle(client, db_session, event, data_type):
+    t = _tenant(db_session, f"abw-r6-wd-{uuid.uuid4().hex[:6]}")
+    intent = _intent(db_session, t)
+    payload = _withdrawal(intent, event=event, data_type=data_type)
+    if data_type is None:
+        payload["data"].pop("type")
+    assert payload["data"]["customer_reference"] == intent.reference  # one of ours
+    assert _send(client, payload).json() == {"status": "ok"}
+    row = db_session.get(AblinerWebhookEvent, payload["id"])
+    assert row.outcome == "ignored" and row.intent_id is None
+    db_session.refresh(intent)
+    assert intent.status == "pending" and intent.payment_id is None and intent.abliner_event_tx_id is None
+    assert not _payments(db_session, intent) and _credits(db_session, intent) == 0
+    assert _send(client, payload).json() == {"status": "duplicate"}  # stored once, never retried into settlement
+    # The real deposit still settles afterwards.
+    assert _send(client, _event(intent)).json() == {"status": "ok"}
+    db_session.refresh(intent)
+    assert intent.status == "completed" and len(_payments(db_session, intent)) == 1
+
+
+def test_r6_3_a_withdrawal_never_touches_a_completed_payment(client, db_session):
+    t = _tenant(db_session, "abw-r6-wd-done")
+    intent = _intent(db_session, t)
+    assert _send(client, _event(intent)).json() == {"status": "ok"}
+    for event, status in (("withdrawal.completed", "completed"), ("withdrawal.reversed", "reversed")):
+        payload = _withdrawal(intent, event=event)
+        payload["data"]["status"] = status  # a "reversed" deposit would raise an M5 alert; a withdrawal must not
+        assert _send(client, payload).json() == {"status": "ok"}
+        assert db_session.get(AblinerWebhookEvent, payload["id"]).outcome == "ignored"
+    db_session.refresh(intent)
+    assert intent.status == "completed" and intent.review_reason is None and len(_payments(db_session, intent)) == 1
+    assert db_session.query(PlatformAudit).filter(PlatformAudit.action.in_(["abliner.review", "abliner.alert"]),
+                                                  PlatformAudit.target_id == str(intent.id)).count() == 0
