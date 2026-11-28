@@ -356,3 +356,26 @@ def test_r6_2_the_operator_test_payment_follows_the_same_rules(db_session, monke
     assert intent.status == expected_status
     count = db_session.query(PlatformAudit).filter_by(action="abliner.idempotency_conflict", target_id=str(intent.id)).count()
     assert count == (1 if audited else 0)
+
+
+def test_r61_3_a_subscription_without_a_plan_is_not_reported_as_the_internal_plan(client, db_session, abliner):
+    """Fix round r6.1, item 3: plan_key NULL is "no plan", not "Internal". The subscription page treats an
+    "internal_plan" answer for every offer as "Not paid for" and hides top-ups and storage requests; a
+    subscription without a plan must keep them (and is still never charged through Mobile Money)."""
+    from app.services.billing import catalogue
+
+    t = _tenant(db_session, "ab-r61-noplan")
+    t.sub.plan_key = None
+    db_session.commit()
+    offers_of = lambda: {i["purpose"]: i for i in client.get(  # noqa: E731
+        f"/api/v1/billing/abliner/offers?subscription_id={t.sub.id}", headers=t.headers).json()["offers"]}
+    for purpose, item in offers_of().items():
+        assert item["available"] is False and item["amount"] is None, purpose
+        assert item["unavailable_code"] == "no_plan" and "NOVAREX" in item["unavailable_message"], item
+    refused = _pay(client, t)
+    assert refused.status_code == 409 and refused.json()["error"]["code"] == "no_plan"
+    assert abliner.calls == [] and db_session.query(PaymentIntent).filter_by(subscription_id=t.sub.id).count() == 0
+    # The Internal plan keeps its own answer.
+    t.sub.plan_key = catalogue.internal_plan_key(t.sub.family)
+    db_session.commit()
+    assert {item["unavailable_code"] for item in offers_of().values()} == {"internal_plan"}

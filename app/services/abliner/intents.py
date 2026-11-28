@@ -62,7 +62,9 @@ def _unavailable(purpose: str, code: str, message: str = CONTACT, amount: int | 
 
 def offer(db: Session, subscription: OrganizationSubscription, purpose: str, today: date | None = None) -> Offer:
     plan = db.get(BillingPlan, subscription.plan_key) if subscription.plan_key else None
-    if plan is None or plan.is_internal:
+    if plan is None:  # r6.1 item 3: no plan is not the Internal plan (the page would hide top-ups and storage)
+        return _unavailable(purpose, "no_plan")
+    if plan.is_internal:
         return _unavailable(purpose, "internal_plan", "The Internal plan is not paid for.")
     if not catalogue.plan_on_current_catalogue(plan):
         # Security review M2: prices from an earlier catalogue file are never charged by Mobile Money. The owner
