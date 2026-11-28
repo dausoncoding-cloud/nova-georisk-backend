@@ -142,11 +142,27 @@ Test counts at `7890b92` (sequential, one suite at a time, 2026-11-28; integrati
 |---|---|---|---|---|
 | 1434 passed | 1434 passed | 509 passed | 509 passed | head `e8a0c2d4f6b1` → `f3b5d7e9a1c4` → `d7f9b1c3e5a8` (`phone_sha256` present) → `c5e7a9b1d3f6` (`payment_intents` absent) → head; schema verified both ways; one head |
 
-Known and left as they were (outside the r6 scope, for the reviewer):
-- Reconciliation does not filter withdrawal-type items out of `GET /transactions` results. A withdrawal carrying our reference still goes through settlement's ownership and amount checks; it is the same gap as item 3, on the reconciliation side.
-- `reconcile._pick` still falls back to `items[0]` when nothing is ours; settlement refuses that item (ownership rule M3).
+The two points r6 left open (reconciliation did not filter withdrawal-type items, and `reconcile._pick` fell back to `items[0]`) are closed by r6.1, item 2 below.
 
 The docs-only commit that adds this section changes no code.
+
+#### Fix round r6.1 (2026-11-28), on the same branches
+
+Each item is its own commit with tests that fail before and pass after; guards that already passed are named.
+
+| Item | Change | Commit | Files | Test |
+|---|---|---|---|---|
+| 1 Amount bound | The shared amount rule (`settlement.amount_of`, webhook and reconciliation) works on Decimals and refuses, before any integer is built, an amount whose absolute value is above TZS 3,000,000 (`REPORTED_MAX`, Abliner's documented maximum, equal to `intents.GATEWAY_MAX`) or `amount_cents` above 300,000,000: review with the reason "… is outside what Abliner allows (at most TZS 3,000,000)", no credit, and the event row stores no amount. A signed webhook with `"amount": 1e20`, `"1e400"`, 2^63 or a huge `amount_cents` raised a DataError on the event insert and answered 500; it now answers 200 `ok`. `"1e999999999"` cannot overflow (`copy_abs`, `ArithmeticError` caught) | `742eada` | `app/services/abliner/settlement.py` | `test_abliner_webhooks.py::test_r61_1_*` (webhook 8 cases, reconciliation 7, the rule). 30 failed before; the raw JSON number `1e400` (parsed as infinity) was already refused and is a guard |
+| 2 Reconcile tightening | Only our own deposit is used: `customer_reference` equals ours, or no reference and our `abliner_tx_id`; a `type`, when present, must be `deposit`. Otherwise no transaction is handed to settlement: the intent stays open and expires normally, and the Integrations status records `reconcile_foreign_items`. The "first returned item" fallback is removed. Plan §5 updated | `c320ce1` | `app/services/abliner/reconcile.py`, `docs/ABLINER_PAYMENTS_PLAN.md` | `test_abliner_webhooks.py::test_r61_2_a_foreign_item_leaves_the_intent_open_until_it_expires[*]` (5 cases, 10 failed before); guard `::test_r61_2_our_own_deposit_still_settles[*]`. Changed, as they relied on the fallback (expected "review" → "stays pending" plus the foreign status; every no-credit assertion kept, reasons in their docstrings): `::test_m3_a_reference_less_completed_deposit_of_a_common_amount_never_credits`, `::test_r6_4_an_id_match_with_another_reference_never_settles` |
+| 3 Subscription without a plan | `intents.offer()` answered `internal_plan` for `plan_key` NULL too, so the subscription page (frontend r6-5) showed "Not paid for" and hid the top-up card and the storage request. A missing plan now answers `no_plan` ("Contact NOVAREX to pay for this."); it is still never charged (POST refused with 409 `no_plan`). Response shape unchanged; no frontend code change. With no plan there is no price, so the top-up card says "Top-ups are not offered for this plan yet" (as before r6) | `55b6094`; frontend `0febba4` (test only) | `app/services/abliner/intents.py` | `test_abliner_payments.py::test_r61_3_a_subscription_without_a_plan_is_not_reported_as_the_internal_plan` (fails before); frontend `InternalPlan.test.tsx` "My subscription without a plan" (fails when fed the old `internal_plan` answer, passes with `no_plan`) |
+
+Test counts at `55b6094` (sequential, one suite at a time, 2026-11-28, 20:49–21:57 EAT):
+
+| Unit OFF | Unit ON | Integration OFF | Integration ON | Migration round trip |
+|---|---|---|---|---|
+| 1434 passed | 1434 passed | 557 passed | 557 passed | head `e8a0c2d4f6b1` → `f3b5d7e9a1c4` → `d7f9b1c3e5a8` (`phone_sha256` present) → `c5e7a9b1d3f6` (`payment_intents` absent) → head; schema verified both ways; one head |
+
+The docs-only commit that adds this subsection changes no code.
 
 ### 4.4 Rebase and tests
 
