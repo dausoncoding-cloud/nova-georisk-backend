@@ -6,6 +6,7 @@
   body is serialised once; the same bytes are signed and sent.
 - One HTTP attempt per call, never an automatic retry with a new Idempotency-Key. Timeouts: connect 5 s,
   read 15 s.
+- Any 2xx with a JSON object that is not {"status": "error"} is success (200 and 201 both seen in Abliner's docs).
 - No secret, phone number, body or header ever reaches a log line, an exception message or repr().
 """
 from __future__ import annotations
@@ -22,6 +23,10 @@ import httpx
 from app.core.config import get_settings
 
 TIMEOUT = httpx.Timeout(20.0, connect=5.0, read=15.0)
+# Error codes after which a push may already have been sent (fix round r6, item 2).
+IN_PROGRESS_CODES = frozenset({"request_in_progress"})
+# A definite refusal of the Idempotency-Key itself: recorded in the platform audit as well (fix round r6, item 2).
+IDEMPOTENCY_CONFLICT = "idempotency_conflict"
 
 
 class AblinerError(Exception):
@@ -90,8 +95,11 @@ class AblinerClient:
         if response.status_code >= 400 or not isinstance(payload, dict) or payload.get("status") == "error":
             payload = payload if isinstance(payload, dict) else {}
             code = str(payload.get("code") or ("rate_limited" if response.status_code == 429 else f"http_{response.status_code}"))
+            # Fix round r6, item 2: "request_in_progress" means Abliner is still handling this Idempotency-Key, so a
+            # push may already be on the phone: uncertain, like a timeout. Reconciliation decides.
             raise AblinerError(code[:60], response.status_code, retryable=bool(payload.get("retryable")),
-                               transaction_id=str(payload["transaction_id"])[:80] if payload.get("transaction_id") else None)
+                               transaction_id=str(payload["transaction_id"])[:80] if payload.get("transaction_id") else None,
+                               uncertain=code in IN_PROGRESS_CODES)
         return payload
 
     def create_deposit(self, *, amount: int, phone: str, reference: str, idempotency_key: str,

@@ -275,3 +275,84 @@ def test_a_timeout_is_pending_unknown_not_failed_and_not_retried(client, db_sess
     assert intent.status == "pending_unknown" and len(abliner.calls) == 1
     # Still one open payment: the customer cannot start a second prompt while this one is unresolved.
     assert _pay(client, t).json()["error"]["code"] == "payment_in_progress"
+
+
+# --- Fix round r6, item 2: 409 request_in_progress is undecided, 409 idempotency_conflict is a refusal -----------
+
+def test_r6_2_request_in_progress_stays_pending_unknown_and_reconciliation_decides(client, db_session, abliner):
+    from datetime import datetime, timedelta, timezone
+
+    from app.services.abliner import reconcile
+
+    t = _tenant(db_session, "ab-r6-in-progress")
+    abliner.reply = lambda r: httpx.Response(409, json={"status": "error", "code": "request_in_progress"})
+    response = _pay(client, t)
+    assert response.status_code == 201, response.text  # a push may already be on the phone: never "failed"
+    assert response.json()["status"] == "pending" and "haven't heard back" in response.json()["message"]
+    intent = db_session.query(PaymentIntent).filter_by(organization_id=t.org.id).one()
+    db_session.refresh(intent)
+    assert (intent.status, intent.failure_code) == ("pending_unknown", None) and len(abliner.calls) == 1
+    assert _pay(client, t).json()["error"]["code"] == "payment_in_progress"  # still the one open payment
+    # Reconciliation then finds the deposit Abliner was still handling, and settles it.
+    abliner.reply = lambda r: httpx.Response(200, json={"status": "success", "data": [{
+        "id": "tx_late", "type": "deposit", "status": "completed", "amount": intent.amount, "currency": "TZS",
+        "customer_reference": intent.reference}]})
+    report = reconcile.run(db_session, abliner.client(), apply=True,
+                           now=datetime.now(timezone.utc) + timedelta(minutes=5))
+    assert report.counts == {"settled": 1}
+    db_session.refresh(intent)
+    assert intent.status == "completed" and db_session.query(Payment).filter_by(id=intent.payment_id).count() == 1
+
+
+@pytest.mark.parametrize("transaction_id", [None, "tx_conflict"])
+def test_r6_2_idempotency_conflict_is_a_definite_rejection_and_is_audited(client, db_session, abliner, transaction_id):
+    from app.models.billing import PlatformAudit
+
+    t = _tenant(db_session, f"ab-r6-conflict-{transaction_id or 'none'}")
+    body = {"status": "error", "code": "idempotency_conflict", **({"transaction_id": transaction_id} if transaction_id else {})}
+    abliner.reply = lambda r: httpx.Response(409, json=body)
+    response = _pay(client, t)
+    assert response.status_code == 409 and response.json()["error"]["code"] == "payment_in_progress"
+    intent = db_session.query(PaymentIntent).filter_by(organization_id=t.org.id).one()
+    db_session.refresh(intent)
+    assert (intent.status, intent.failure_code, intent.abliner_tx_id) == ("failed", "payment_in_progress", transaction_id)
+    row = db_session.query(PlatformAudit).filter_by(action="abliner.idempotency_conflict", target_id=str(intent.id)).one()
+    assert row.actor_label == "system:abliner" and row.organization_id == t.org.id
+    assert "idempotency_conflict" in row.reason and row.current["http_status"] == 409
+    assert row.current["abliner_tx_id"] == transaction_id
+    assert db_session.query(Payment).count() == 0
+
+
+@pytest.mark.parametrize("http_status", [200, 201])
+def test_r6_2_deposit_create_accepts_200_and_201(client, db_session, abliner, http_status):
+    t = _tenant(db_session, f"ab-r6-ok-{http_status}")
+    abliner.reply = lambda r: httpx.Response(http_status, json={"status": "success", "data": {
+        "id": f"tx_ok_{http_status}", "status": "pending"}})
+    response = _pay(client, t)
+    assert response.status_code == 201 and response.json()["status"] == "pending", response.text
+    intent = db_session.query(PaymentIntent).filter_by(organization_id=t.org.id).one()
+    db_session.refresh(intent)
+    assert (intent.status, intent.abliner_tx_id) == ("pending", f"tx_ok_{http_status}")
+
+
+@pytest.mark.parametrize("code, expected_status, audited", [
+    ("request_in_progress", "pending_unknown", False), ("idempotency_conflict", "failed", True)])
+def test_r6_2_the_operator_test_payment_follows_the_same_rules(db_session, monkeypatch, code, expected_status, audited):
+    from app.models.billing import PlatformAudit
+    from app.services.abliner import intents
+    from app.services.platform_admin import access
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "abliner_api_key", SecretStr("tsl_live_TEST_placeholder"))
+    monkeypatch.setattr(settings, "abliner_webhook_secret", SecretStr("whsec_TEST_placeholder"))
+    t = _tenant(db_session, f"ab-r6-test-{code[:8]}")
+    admin_t = _tenant(db_session, f"ab-r6-admin-{code[:8]}", plan_key="frris_wrris.internal")
+    access.grant(db_session, email=None, user_id=admin_t.user.id, reason="operator", operator="test")
+    db_session.commit()
+    fake = AblinerClient(transport=httpx.MockTransport(
+        lambda r: httpx.Response(409, json={"status": "error", "code": code})))
+    intent = intents.create_test(db_session, admin_user_id=admin_t.user.id, subscription_id=t.sub.id,
+                                 phone_number=PHONE, operator="test", client=fake)
+    assert intent.status == expected_status
+    count = db_session.query(PlatformAudit).filter_by(action="abliner.idempotency_conflict", target_id=str(intent.id)).count()
+    assert count == (1 if audited else 0)

@@ -135,3 +135,23 @@ def test_phone_rejected(raw):
 def test_phone_is_masked_and_never_hashed():
     assert phones.masked("255712345678") == "2557•••••678"
     assert not hasattr(phones, "digest")  # security review M4: no hash of the number is computed or kept
+
+
+# --- Fix round r6, item 2 ---------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("code, uncertain", [("request_in_progress", True), ("idempotency_conflict", False),
+                                             ("ussd_session_busy", False)])
+def test_r6_2_only_request_in_progress_leaves_the_outcome_uncertain(configured, code, uncertain):
+    client = _client(lambda r: httpx.Response(409, json={"status": "error", "code": code}), [])
+    with pytest.raises(AblinerError) as caught:
+        client.create_deposit(amount=500, phone="255712345678", reference="NOVA-X", idempotency_key="k" * 8,
+                              callback_url="https://x")
+    assert (caught.value.code, caught.value.http_status, caught.value.uncertain) == (code, 409, uncertain)
+
+
+@pytest.mark.parametrize("http_status", [200, 201])
+def test_r6_2_deposit_success_is_200_or_201(configured, http_status):
+    client = _client(lambda r: httpx.Response(http_status, json={"status": "success", "data": {"id": "tx_2", "status": "pending"}}), [])
+    deposit = client.create_deposit(amount=500, phone="255712345678", reference="NOVA-X", idempotency_key="k" * 8,
+                                    callback_url="https://x")
+    assert (deposit.id, deposit.status) == ("tx_2", "pending")
