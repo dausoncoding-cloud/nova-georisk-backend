@@ -1,7 +1,7 @@
 # Abliner Mobile Money payments: release record
 
 Branch `feat/abliner-payments` (backend and frontend). Backend rebased on `main` `2f90ed0` (r12, tag `firris-science-2-r12`; see §4.4). Design: `docs/ABLINER_PAYMENTS_PLAN.md`.
-**Merged and deployed in r13 (2026-11-28), with every flag OFF; r14 followed.** The review's findings and fixes are in §4. Enabling, phase 1, is in §5.
+**Merged and deployed in r13 (2026-11-28), with every flag OFF; r14 followed; fix rounds r6–r6.2 deployed in r15 (2026-11-29), every flag OFF, Abliner key and webhook secret not yet entered.** The review's findings and fixes are in §4. Enabling, phase 1, is in §5.
 
 Ships switched off: `ABLINER_PAYMENTS_ENABLED=false`. Billing enforcement is unchanged.
 Secrets come only from the server environment (`ABLINER_API_KEY`, `ABLINER_WEBHOOK_SECRET`), set by the owner over SSH. No value appears in code, tests (placeholders `tsl_live_TEST…`, `whsec_TEST…`), logs, API responses or the console.
@@ -222,10 +222,10 @@ As documented: Idempotency-Key (stored per intent, one attempt); deposit signing
 |---|---|---|---|
 | 1 | Backup and rollback plan for the data steps (§5.2) | Claude | done |
 | 2 | `apply-catalogue --apply`, catalogue v2 (§5.3) | Claude | **done** |
-| 3 | Backfill: NOVAREX (`legacy`) on the Internal plan (§5.4) | Claude | applied, then **undone** (owner decision); redo on enable day after the Subscription page fix |
+| 3 | Backfill: NOVAREX (`legacy`) on the Internal plan (§5.4) | Claude | applied, then **undone** (owner decision); **redone in r15** (2026-11-29) after the Internal-view fix was deployed: subscription `cbda964d…`, verified (R15 record §10) |
 | 4 | `create-test-organization --apply` (§5.5) | Claude | **done** (`nova-payments-test`) |
-| 5 | Fix round r6 (§5.0 items 1–4): review, merge | another session; owner approves | open |
-| 6 | Deploy r15 with every flag OFF (needs the template change in §5.6, note 1) | Claude | open |
+| 5 | Fix round r6 (§5.0 items 1–4): review, merge | another session; owner approves | **done** (merged in r15, `96c0ed9`) |
+| 6 | Deploy r15 with every flag OFF (needs the template change in §5.6, note 1) | Claude | **done** (r15, 2026-11-29; R15 record) |
 | 7 | In the Abliner dashboard: create a **new** API key "NOVA-GeoRisk production" and **rotate** the webhook signing secret, at the moment of entering them. The dashboard callback URL **stays empty**, because `callback_url` is sent per request | **owner only** | open |
 | 8 | Over SSH, enter both values with the §5.6 procedure; restart api and worker only | **owner only** (secrets) | open |
 | 9 | Check the values are loaded without printing them (§5.6); edge check: an empty POST to the webhook now answers `401 invalid_signature` (today `503 webhook_not_configured`) | Claude or owner (no secret needed) | open |
@@ -551,8 +551,8 @@ The BFF and the gateway never get them. `ABLINER_PAYMENTS_ENABLED` is **not** se
    - Its payment, reversal, receipt and audit rows stay: payments are append-only and the books must keep them.
    - Do not try to delete the organization.
 4. Then, outside this test, on enable day:
-   - the Subscription page fix is deployed;
-   - the NOVAREX backfill is redone (§5.4);
+   - the Subscription page fix is deployed (**done**, r15);
+   - the NOVAREX backfill is redone (§5.4) (**done**, r15);
    - `ABLINER_PAYMENTS_ENABLED=true` (§3 step 9), on the owner's word.
 
 ### 5.8 Phase 1 result (2026-11-28)
