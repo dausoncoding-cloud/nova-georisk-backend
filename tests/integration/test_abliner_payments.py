@@ -277,6 +277,43 @@ def test_a_timeout_is_pending_unknown_not_failed_and_not_retried(client, db_sess
     assert _pay(client, t).json()["error"]["code"] == "payment_in_progress"
 
 
+@pytest.mark.parametrize("failure", ["read-timeout", "connect-timeout", "total-deadline", "connect-error",
+                                     "protocol-error"])
+def test_any_timeout_or_transport_error_on_the_deposit_is_pending_unknown_with_no_credit(client, db_session, abliner,
+                                                                                         monkeypatch, failure):
+    """The live TZS 500 test: our POST /deposits timed out while Abliner had already created the deposit. Whatever the
+    transport failure, the payment is pending_unknown (never failed), nothing is credited, the POST is sent once with
+    its Idempotency-Key and never retried; the webhook or reconciliation decides."""
+    import time
+
+    t = _tenant(db_session, f"ab-transport-{failure}")
+    monkeypatch.setattr(get_settings(), "abliner_deposit_total_timeout_seconds", 0.2)
+
+    def reply(request):
+        if failure == "total-deadline":
+            time.sleep(1.0)  # Abliner creates the deposit, but answers after our deadline
+            return httpx.Response(201, json={"status": "success", "data": {"id": "tx_late", "status": "pending"}})
+        raise {"read-timeout": httpx.ReadTimeout, "connect-timeout": httpx.ConnectTimeout,
+               "connect-error": httpx.ConnectError, "protocol-error": httpx.RemoteProtocolError}[failure](
+            "boom", request=request)
+
+    abliner.reply = reply
+    before = db_session.query(CreditLedgerEntry).filter_by(subscription_id=t.sub.id).count()
+    response = _pay(client, t)
+    assert response.status_code == 201 and response.json()["status"] == "pending", response.text
+    assert "haven't heard back" in response.json()["message"]
+    intent = db_session.query(PaymentIntent).filter_by(organization_id=t.org.id).one()
+    db_session.refresh(intent)
+    assert (intent.status, intent.failure_code, intent.payment_id) == ("pending_unknown", None, None)
+    assert len(abliner.calls) == 1 and abliner.calls[0].headers["idempotency-key"] == intent.idempotency_key
+    assert db_session.query(Payment).count() == 0
+    assert db_session.query(CreditLedgerEntry).filter_by(subscription_id=t.sub.id).count() == before
+    if failure == "total-deadline":
+        time.sleep(1.0)  # the late answer arrives after the deadline and changes nothing
+        db_session.expire_all()
+        assert db_session.get(PaymentIntent, intent.id).status == "pending_unknown" and len(abliner.calls) == 1
+
+
 # --- Fix round r6, item 2: 409 request_in_progress is undecided, 409 idempotency_conflict is a refusal -----------
 
 def test_r6_2_request_in_progress_stays_pending_unknown_and_reconciliation_decides(client, db_session, abliner):

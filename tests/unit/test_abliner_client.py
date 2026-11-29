@@ -155,3 +155,149 @@ def test_r6_2_deposit_success_is_200_or_201(configured, http_status):
     deposit = client.create_deposit(amount=500, phone="255712345678", reference="NOVA-X", idempotency_key="k" * 8,
                                     callback_url="https://x")
     assert (deposit.id, deposit.status) == ("tx_2", "pending")
+
+
+# --- POST /deposits timeouts and the one log line per call (Abliner answers after the push is accepted) ----------
+
+import time  # noqa: E402
+
+from app.services.abliner import client as client_module  # noqa: E402
+
+REFERENCE = "NOVA-ABCDEFGH"
+IDEMPOTENCY_KEY = "intent-key-secret-ish-1"
+CALLBACK = "https://app.example/hook"
+
+
+def _deposit(client):
+    return client.create_deposit(amount=500, phone="255712345678", reference=REFERENCE,
+                                 idempotency_key=IDEMPOTENCY_KEY, callback_url=CALLBACK)
+
+
+def test_deposit_uses_the_deposit_timeouts_and_other_calls_keep_theirs(configured):
+    calls = []
+    ok = lambda r: httpx.Response(201, json={"status": "success", "data": {"id": "tx_1", "status": "pending"}})
+    _deposit(_client(ok, calls))
+    _client(lambda r: httpx.Response(200, json={"status": "success", "data": []}), calls).transactions(
+        customer_reference=REFERENCE)
+    _client(lambda r: httpx.Response(200, json={"status": "success"}), calls).check_connection()
+    deposit, listing, balance = (request.extensions["timeout"] for request in calls)
+    assert (deposit["connect"], deposit["read"]) == (10.0, 45.0)
+    assert listing == balance == {"connect": 5.0, "read": 15.0, "write": 20.0, "pool": 20.0}
+    assert client_module.deposit_timeout()[1] == 60.0
+
+
+def test_deposit_timeouts_follow_the_settings(configured, monkeypatch):
+    settings = get_settings()
+    monkeypatch.setattr(settings, "abliner_deposit_connect_timeout_seconds", 7.0)
+    monkeypatch.setattr(settings, "abliner_deposit_read_timeout_seconds", 33.0)
+    monkeypatch.setattr(settings, "abliner_deposit_total_timeout_seconds", 50.0)
+    calls = []
+    _deposit(_client(lambda r: httpx.Response(201, json={"status": "success", "data": {"id": "tx_1"}}), calls))
+    assert (calls[0].extensions["timeout"]["connect"], calls[0].extensions["timeout"]["read"]) == (7.0, 33.0)
+    assert client_module.deposit_timeout()[1] == 50.0
+
+
+def test_past_the_total_deadline_the_deposit_is_an_uncertain_timeout_sent_once(configured, monkeypatch):
+    monkeypatch.setattr(get_settings(), "abliner_deposit_total_timeout_seconds", 0.2)
+    calls = []
+
+    def slow(request):  # each phase is within its own limit, but the whole attempt is not
+        time.sleep(1.0)
+        return httpx.Response(201, json={"status": "success", "data": {"id": "tx_late"}})
+
+    started = time.monotonic()
+    with pytest.raises(AblinerError) as caught:
+        _deposit(_client(slow, calls))
+    assert time.monotonic() - started < 0.9
+    assert (caught.value.code, caught.value.uncertain) == ("timeout", True)
+    assert len(calls) == 1 and calls[0].headers["idempotency-key"] == IDEMPOTENCY_KEY
+
+
+@pytest.mark.parametrize("error, code", [
+    (httpx.ReadTimeout, "timeout"), (httpx.ConnectTimeout, "timeout"), (httpx.WriteTimeout, "timeout"),
+    (httpx.PoolTimeout, "timeout"), (httpx.ConnectError, "network"), (httpx.RemoteProtocolError, "network"),
+    (httpx.ReadError, "network"),
+])
+def test_every_timeout_or_transport_error_on_a_deposit_is_uncertain_and_sent_once(configured, error, code):
+    calls = []
+
+    def fail(request):
+        raise error("boom", request=request)
+
+    with pytest.raises(AblinerError) as caught:
+        _deposit(_client(fail, calls))
+    assert (caught.value.code, caught.value.uncertain) == (code, True)
+    assert len(calls) == 1 and calls[0].headers["idempotency-key"] == IDEMPOTENCY_KEY
+
+
+def _production_levels(caplog):
+    """Capture everything at DEBUG, except the third-party loggers production keeps at WARNING."""
+    from app.core.logging import QUIET_LOGGERS
+
+    for name in QUIET_LOGGERS:
+        caplog.set_level(logging.WARNING, logger=name)
+    caplog.set_level(logging.DEBUG)  # last: set_level also sets the capture handler's level
+
+
+def test_production_logging_keeps_httpx_request_urls_out_of_the_log():
+    from app.core.logging import QUIET_LOGGERS, configure_logging
+
+    root = logging.getLogger()
+    saved = (root.level, root.handlers[:], {name: logging.getLogger(name).level for name in QUIET_LOGGERS})
+    try:
+        configure_logging()
+        assert {"httpx", "httpcore"} <= set(QUIET_LOGGERS)
+        assert all(logging.getLogger(name).getEffectiveLevel() == logging.WARNING for name in ("httpx", "httpcore"))
+    finally:
+        root.setLevel(saved[0])
+        root.handlers = saved[1]
+        for name, level in saved[2].items():
+            logging.getLogger(name).setLevel(level)
+
+
+def _call_lines(caplog):
+    return [record for record in caplog.records if record.name == client_module.__name__
+            and record.getMessage().startswith("Abliner HTTP ")]
+
+
+@pytest.mark.parametrize("reply, outcome", [
+    (lambda r: httpx.Response(201, json={"status": "success", "data": {"id": "tx_1", "status": "pending"}}), "201"),
+    (lambda r: httpx.Response(422, json={"status": "error", "code": "invalid_phone", "message": "255712345678"}), "422"),
+    (lambda r: (_ for _ in ()).throw(httpx.ReadTimeout("slow 255712345678", request=r)), "ReadTimeout"),
+    (lambda r: (_ for _ in ()).throw(httpx.ConnectError(f"refused {REFERENCE}", request=r)), "ConnectError"),
+])
+def test_one_log_line_per_call_with_elapsed_time_and_nothing_secret(configured, caplog, reply, outcome):
+    _production_levels(caplog)
+    try:
+        _deposit(_client(reply, []))
+    except AblinerError:
+        pass
+    lines = _call_lines(caplog)
+    assert len(lines) == 1
+    message = lines[0].getMessage()
+    assert message.startswith(f"Abliner HTTP POST /deposits -> {outcome} in ") and message.endswith(" ms")
+    assert int(message.rsplit(" in ", 1)[1].removesuffix(" ms")) >= 0
+    text = caplog.text + "".join(str(record.args) for record in caplog.records)
+    for value in (API_KEY, SECRET, "255712345678", "0712345678", "712345678", REFERENCE, IDEMPOTENCY_KEY, CALLBACK,
+                  "Bearer", "x-abliner-signature", "Idempotency-Key"):
+        assert value not in text, value
+
+
+def test_listing_logs_the_path_template_without_the_query(configured, caplog):
+    _production_levels(caplog)
+    _client(lambda r: httpx.Response(200, json={"status": "success", "data": []}), []).transactions(
+        customer_reference=REFERENCE, idempotency_key=IDEMPOTENCY_KEY, transaction_id="tx_secretid")
+    lines = [record.getMessage() for record in _call_lines(caplog)]
+    assert len(lines) == 1 and lines[0].startswith("Abliner HTTP GET /transactions -> 200 in ")
+    for value in (REFERENCE, IDEMPOTENCY_KEY, "tx_secretid", "limit", "?", API_KEY):
+        assert value not in caplog.text, value
+
+
+def test_a_slow_deadline_timeout_is_logged_with_its_class_and_elapsed_time(configured, monkeypatch, caplog):
+    caplog.set_level(logging.DEBUG)
+    monkeypatch.setattr(get_settings(), "abliner_deposit_total_timeout_seconds", 0.2)
+    with pytest.raises(AblinerError):
+        _deposit(_client(lambda r: (time.sleep(0.6), httpx.Response(201, json={}))[1], []))
+    (line,) = [record.getMessage() for record in _call_lines(caplog)]
+    assert line.startswith("Abliner HTTP POST /deposits -> TotalTimeout in ")
+    assert 150 <= int(line.rsplit(" in ", 1)[1].removesuffix(" ms")) < 600

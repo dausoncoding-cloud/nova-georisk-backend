@@ -169,6 +169,13 @@ class Settings(BaseSettings):
     abliner_reconcile_min_age_minutes: int = 3
     # A payment with no result from Abliner after this long is "expired" (no credits).
     abliner_intent_expiry_minutes: int = 30
+    # POST /deposits only: Abliner answers after the mobile network has accepted the push, which took longer than the
+    # old 15 s read timeout in the live TZS 500 test. Every other Abliner call keeps client.TIMEOUT (5 s / 15 s / 20 s).
+    # Bounds (validated below): each > 0, connect <= 30, read <= 120, total <= 300 (well inside the BFF's and the
+    # edge's 330 s), total >= read and total >= connect.
+    abliner_deposit_connect_timeout_seconds: float = 10.0
+    abliner_deposit_read_timeout_seconds: float = 45.0
+    abliner_deposit_total_timeout_seconds: float = 60.0
 
     @property
     def allowed_cors_origins(self) -> list[str]:
@@ -202,6 +209,12 @@ class Settings(BaseSettings):
             # Security review round 4, item 3: 0 or less would close viewing and downloads the moment it applies.
             raise ValueError("BILLING_VIEW_GRACE_DAYS must be unset or a whole number of days, 1 or more "
                              f"(got {self.billing_view_grace_days}).")
+        connect, read, total = (self.abliner_deposit_connect_timeout_seconds, self.abliner_deposit_read_timeout_seconds,
+                                self.abliner_deposit_total_timeout_seconds)
+        if not (0 < connect <= 30 and 0 < read <= 120 and 0 < total <= 300 and total >= read and total >= connect):
+            raise ValueError("ABLINER_DEPOSIT_*_TIMEOUT_SECONDS: connect 0-30, read 0-120, total 0-300 seconds, each "
+                             f"above 0, and total at least read and connect (got connect {connect}, read {read}, "
+                             f"total {total}).")
         if any(not 1 <= value <= 99 for value in self.billing_storage_warning_percents):
             raise ValueError("BILLING_STORAGE_WARNING_PERCENTS are between 1 and 99 (100% is always a warning).")
         if (

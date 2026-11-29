@@ -50,7 +50,8 @@
 **Client:** `app/services/abliner/client.py`, a small `httpx` client.
 - **Base URL:** `ABLINER_API_BASE_URL`, default `https://abliner.net`, path `/api/v1/…`.
 - **Authentication:** `Authorization: Bearer <ABLINER_API_KEY>`, read from the environment at call time. It is held as a `SecretStr` and excluded from `repr`, logs and errors.
-- **Timeouts:** connect 5 s, read 15 s, total 20 s.
+- **Timeouts:** POST /deposits: connect 10 s, read 45 s, total 60 s (settings `ABLINER_DEPOSIT_CONNECT_TIMEOUT_SECONDS`, `..._READ_...`, `..._TOTAL_...`; Abliner answers only after the mobile network accepts the push, which took longer than 15 s in the live TZS 500 test). Every other call: connect 5 s, read 15 s, total 20 s. A timeout or transport error on POST /deposits is uncertain: the intent becomes `pending_unknown`, nothing is credited, the POST is never retried automatically; the webhook or reconciliation decides.
+- **Logging:** one line per Abliner HTTP call: method, path template, status code or exception class, elapsed ms. No body, header, query string, phone, key or reference.
 - **No automatic retry with a new key, ever.** One HTTP attempt per call. A timeout leaves the intent `pending_unknown`, and reconciliation (§5) finds out what happened.
 
 **`POST /api/v1/deposits`:**
