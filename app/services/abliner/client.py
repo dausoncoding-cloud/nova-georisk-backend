@@ -7,8 +7,9 @@
 - One HTTP attempt per call, never an automatic retry (and never a new Idempotency-Key). Timeouts: POST /deposits
   uses the ABLINER_DEPOSIT_* settings (default connect 10 s, read 45 s, total 60 s), because Abliner answers only
   after the mobile network accepts the push; every other call keeps TIMEOUT (connect 5 s, read 15 s, 20 s for write
-  and pool). httpx has no overall limit, so the total is a deadline around the one attempt: past it the call is a
-  timeout (uncertain, so the intent becomes pending_unknown) and the connection is closed.
+  and pool). httpx has no overall limit, so the total is a deadline around the one attempt: past it the caller
+  gets a timeout (uncertain, so the intent becomes pending_unknown). The attempt itself is not cut off: its worker
+  thread and socket end at httpx's phase timeouts, and its late answer is discarded.
 - One log line per HTTP call: method, path template, status code or exception class, elapsed milliseconds. Never a
   body, header, query string, phone number, key or reference.
 - Any 2xx with a JSON object that is not {"status": "error"} is success (200 and 201 both seen in Abliner's docs).
@@ -106,7 +107,9 @@ class AblinerClient:
         except FutureTimeout:
             raise TotalTimeout() from None
         finally:
-            http.close()  # past the deadline this also drops the connection the attempt is still waiting on
+            # Past the deadline the caller gets "timeout" at once, but this does not stop the attempt: the worker thread
+            # and its socket end only at httpx's own phase timeouts (connect / read above). Any late answer is discarded.
+            http.close()
             runner.shutdown(wait=False)
 
     def _request(self, method: str, path: str, *, body: bytes | None = None, headers: dict | None = None,

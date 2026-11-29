@@ -416,3 +416,130 @@ def test_r61_3_a_subscription_without_a_plan_is_not_reported_as_the_internal_pla
     t.sub.plan_key = catalogue.internal_plan_key(t.sub.family)
     db_session.commit()
     assert {item["unavailable_code"] for item in offers_of().values()} == {"internal_plan"}
+
+
+# --- The signed webhook settles the payment while our POST /deposits is still waiting (reviewer should-fix) ---------
+
+def _webhook_settles(engine, intent_id):
+    """What the signed webhook does in its own request and transaction, while ours waits in create_deposit."""
+    import hashlib
+    import hmac
+    import json
+    import time
+
+    from sqlalchemy.orm import Session
+
+    from app.services.abliner import webhooks
+
+    with Session(bind=engine) as side:
+        intent = side.get(PaymentIntent, intent_id)
+        assert intent.status == "created"  # our thread has not written yet
+        payload = {"id": f"evt_{uuid.uuid4()}", "event": "transaction.completed", "created_at": "2026-11-30T08:00:00.000Z",
+                   "data": {"id": str(uuid.uuid4()), "type": "deposit", "method": "mobile", "amount": intent.amount,
+                            "currency": "TZS", "status": "completed", "reference": "ABL1",
+                            "customer_reference": intent.reference, "provider_reference": "PRV-1",
+                            "completed_at": "2026-11-30T08:00:00.000Z"}}
+        body = json.dumps(payload).encode()
+        ts = str(int(time.time()))
+        signature = hmac.new(b"whsec_TEST_placeholder", ts.encode() + b"." + body, hashlib.sha256).hexdigest()
+        webhooks.process(side, body, {"x-webhook-timestamp": ts, "x-webhook-signature": signature,
+                                      "x-webhook-id": payload["id"]})
+        side.expire_all()
+        intent = side.get(PaymentIntent, intent_id)
+        assert intent.status == "completed", intent.status
+        return _snapshot(side, intent)
+
+
+def _snapshot(db, intent):
+    from app.models.billing import PlatformAudit
+
+    return {
+        "status": intent.status, "payment_id": intent.payment_id, "abliner_tx_id": intent.abliner_tx_id,
+        "payments": sorted((str(p.id), p.amount) for p in db.query(Payment).filter_by(subscription_id=intent.subscription_id)),
+        "ledger": sorted((str(e.id), e.kind, e.amount) for e in db.query(CreditLedgerEntry).filter_by(
+            subscription_id=intent.subscription_id)),
+        "audit": sorted((a.action, str(a.id)) for a in db.query(PlatformAudit).filter_by(target_id=str(intent.id))),
+    }
+
+
+def _racing(engine, reply):
+    """A mocked Abliner whose POST /deposits lets the webhook settle the intent first, then answers `reply`."""
+    import json
+
+    from sqlalchemy.orm import Session
+
+    seen = {}
+
+    def handler(request):
+        with Session(bind=engine) as side:
+            intent_id = side.query(PaymentIntent.id).filter_by(reference=json.loads(request.content)["reference"]).scalar()
+        seen["intent_id"] = intent_id
+        seen["after_webhook"] = _webhook_settles(engine, intent_id)
+        return reply(request)
+
+    return AblinerClient(transport=httpx.MockTransport(handler)), seen
+
+
+def _ok(request):
+    return httpx.Response(201, json={"status": "success", "data": {"id": "tx_reply", "status": "pending"}})
+
+
+def _slow(request):
+    raise httpx.ReadTimeout("slow", request=request)
+
+
+def _refused(request):
+    return httpx.Response(422, json={"status": "error", "code": "invalid_phone"})
+
+
+@pytest.mark.parametrize("path, reply", [("success", _ok), ("timeout", _slow), ("refusal", _refused)])
+def test_a_webhook_settling_during_the_deposit_call_is_never_overwritten(client, db_session, engine, abliner, caplog,
+                                                                         path, reply):
+    caplog.set_level(logging.INFO, logger="app.services.abliner.intents")
+    t = _tenant(db_session, f"ab-race-{path}")
+    fake, seen = _racing(engine, reply)
+    client.app.dependency_overrides[get_abliner_client] = lambda: fake
+    response = _pay(client, t)
+    assert response.status_code == 201, response.text  # never an error: the payment did complete
+    assert response.json()["status"] == "completed"
+    db_session.expire_all()
+    intent = db_session.get(PaymentIntent, seen["intent_id"])
+    assert _snapshot(db_session, intent) == seen["after_webhook"]  # status, payment, credits, audit: all unchanged
+    assert intent.status == "completed" and len(seen["after_webhook"]["payments"]) == 1
+    assert not [a for a, _ in seen["after_webhook"]["audit"] if a in {"abliner.alert", "abliner.review"}]
+    lines = [r.getMessage() for r in caplog.records if "not applied" in r.getMessage()]
+    assert lines == ["Abliner deposit answer not applied: the payment had already moved on to completed"]
+    for value in (str(intent.id), intent.reference, intent.abliner_tx_id or "-", FULL, "tx_reply"):
+        assert value not in lines[0]
+
+
+@pytest.mark.parametrize("path, reply", [("success", _ok), ("timeout", _slow)])
+def test_the_operator_test_payment_is_never_overwritten_by_a_late_answer(db_session, engine, monkeypatch, path, reply):
+    from app.services.abliner import intents
+    from app.services.platform_admin import access
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "abliner_api_key", SecretStr("tsl_live_TEST_placeholder"))
+    monkeypatch.setattr(settings, "abliner_webhook_secret", SecretStr("whsec_TEST_placeholder"))
+    t = _tenant(db_session, f"ab-race-op-{path}")
+    admin_t = _tenant(db_session, f"ab-race-admin-{path}", plan_key="frris_wrris.internal")
+    access.grant(db_session, email=None, user_id=admin_t.user.id, reason="operator", operator="test")
+    db_session.commit()
+    fake, seen = _racing(engine, reply)
+    intent = intents.create_test(db_session, admin_user_id=admin_t.user.id, subscription_id=t.sub.id,
+                                 phone_number=PHONE, operator="test", client=fake)
+    assert intent.status == "completed"
+    db_session.expire_all()
+    intent = db_session.get(PaymentIntent, seen["intent_id"])
+    assert _snapshot(db_session, intent) == seen["after_webhook"]
+    assert not [a for a, _ in seen["after_webhook"]["audit"] if a in {"abliner.alert", "abliner.review"}]
+
+
+@pytest.mark.parametrize("path, reply, expected", [("success", _ok, "pending"), ("timeout", _slow, "pending_unknown")])
+def test_without_a_race_the_answer_is_still_written(client, db_session, abliner, path, reply, expected):
+    t = _tenant(db_session, f"ab-norace-{path}")
+    abliner.reply = reply
+    assert _pay(client, t).json()["status"] == "pending"
+    intent = db_session.query(PaymentIntent).filter_by(organization_id=t.org.id).one()
+    db_session.refresh(intent)
+    assert intent.status == expected and (intent.abliner_tx_id == "tx_reply") == (path == "success")

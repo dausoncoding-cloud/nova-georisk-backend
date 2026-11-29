@@ -7,12 +7,16 @@
 test-payment asks for the phone number at a prompt (so it stays out of the shell history) unless --phone is given,
 and never prints it. Without --apply it only shows what it would do.
 
-Prints JSON counts only: no phone numbers, no payloads, no secrets.
+Prints JSON counts only: no phone numbers, no payloads, no secrets. On stderr, the Abliner client's one line per
+HTTP call (method, path template, status code or exception class, elapsed ms), which carries no phone number, key,
+reference or id; nothing else from the app is logged at INFO here, and httpx/httpcore stay at WARNING.
 """
 from __future__ import annotations
 
 import argparse
 import json
+import logging
+import sys
 import uuid
 
 from app.db.session import SessionLocal
@@ -20,7 +24,35 @@ from app.core.http import PublicAPIError
 from app.models.identity import User
 from app.models.platform import OrganizationSubscription
 from app.services.abliner import intents, reconcile
+from app.services.abliner import client as abliner_client
 from app.services.abliner.client import get_client
+
+QUIET = ("httpx", "httpcore")
+
+
+class _Stderr(logging.StreamHandler):
+    """Writes to whatever sys.stderr is at the time (the JSON result stays alone on stdout)."""
+
+    @property
+    def stream(self):
+        return sys.stderr
+
+    @stream.setter
+    def stream(self, value):
+        pass
+
+
+def _log_http_calls() -> None:
+    """Only the client's per-call line (client.py), at INFO on stderr. Not the abliner package as a whole: intents,
+    settlement and reconcile log intent and Abliner ids, which must not reach the operator's terminal or cron log."""
+    calls = logging.getLogger(abliner_client.__name__)
+    if not any(isinstance(handler, _Stderr) for handler in calls.handlers):
+        handler = _Stderr()
+        handler.setFormatter(logging.Formatter("%(asctime)s %(message)s", datefmt="%Y-%m-%dT%H:%M:%S%z"))
+        calls.addHandler(handler)
+    calls.setLevel(logging.INFO)
+    for name in QUIET:
+        logging.getLogger(name).setLevel(logging.WARNING)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -35,6 +67,7 @@ def main(argv: list[str] | None = None) -> int:
     test.add_argument("--phone", help="optional; otherwise asked at a prompt")
     test.add_argument("--apply", action="store_true")
     args = parser.parse_args(argv)
+    _log_http_calls()
     db = SessionLocal()
     try:
         if args.command == "reconcile":

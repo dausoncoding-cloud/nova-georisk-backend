@@ -170,7 +170,8 @@ class Settings(BaseSettings):
     # A payment with no result from Abliner after this long is "expired" (no credits).
     abliner_intent_expiry_minutes: int = 30
     # POST /deposits only: Abliner answers after the mobile network has accepted the push, which took longer than the
-    # old 15 s read timeout in the live TZS 500 test. Every other Abliner call keeps client.TIMEOUT (5 s / 15 s / 20 s).
+    # old 15 s read timeout in the live TZS 500 test. Every other Abliner call keeps client.TIMEOUT (connect 5 s,
+    # read 15 s, write and pool 20 s; no overall limit).
     # Bounds (validated below): each > 0, connect <= 30, read <= 120, total <= 300 (well inside the BFF's and the
     # edge's 330 s), total >= read and total >= connect.
     abliner_deposit_connect_timeout_seconds: float = 10.0

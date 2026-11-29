@@ -129,6 +129,20 @@ def _not_accepted(db: Session, intent: PaymentIntent, exc: AblinerError) -> None
         intent.status, intent.failure_code = "failed", mapped.code
 
 
+def _still_created(db: Session, intent: PaymentIntent) -> bool:
+    """After the Abliner call: lock the intent row (SELECT ... FOR UPDATE, refreshed; the same single-row lock that
+    settlement.apply takes first, so the two cannot deadlock) and tell whether it is still "created". The webhook or
+    reconciliation may have settled it while this thread waited without a lock; then the call's answer must not
+    overwrite its status, payment or credits. The caller writes only when this is True, then commits."""
+    locked = (db.query(PaymentIntent).filter(PaymentIntent.id == intent.id)
+              .populate_existing().with_for_update().one())
+    if locked.status == "created":
+        return True
+    db.commit()  # release the lock; nothing was changed
+    logger.info("Abliner deposit answer not applied: the payment had already moved on to %s", locked.status)
+    return False
+
+
 def create(db: Session, *, organization_id: uuid.UUID, user_id: uuid.UUID, subscription_id: uuid.UUID, purpose: str,
            phone_number: str, request_key: str, client: AblinerClient) -> tuple[PaymentIntent, bool]:
     """Create the intent, commit it, then call Abliner once and record the answer. Returns (intent, replayed).
@@ -180,12 +194,16 @@ def create(db: Session, *, organization_id: uuid.UUID, user_id: uuid.UUID, subsc
                                         callback_url=get_settings().abliner_callback_url)
     except AblinerError as exc:
         mapped = map_error(exc.code, exc.http_status)
+        if not _still_created(db, intent):
+            return intent, False  # settled meanwhile (webhook or reconciliation): the customer sees that state
         _not_accepted(db, intent, exc)
         db.commit()
         logger.warning("Abliner deposit not accepted intent=%s code=%s", intent.id, exc.code)
         if intent.status == "pending_unknown":
             return intent, False  # the customer sees "didn't respond … approve it if prompted"; reconciliation decides
         raise PublicAPIError(mapped.status, mapped.code, mapped.message) from None
+    if not _still_created(db, intent):
+        return intent, False
     intent.status = "pending"
     intent.abliner_tx_id = deposit.id
     db.commit()
@@ -233,9 +251,13 @@ def create_test(db: Session, *, admin_user_id: uuid.UUID, subscription_id: uuid.
                                         idempotency_key=intent.idempotency_key,
                                         callback_url=get_settings().abliner_callback_url)
     except AblinerError as exc:
+        if not _still_created(db, intent):
+            return intent
         _not_accepted(db, intent, exc)
         db.commit()
         logger.warning("Abliner test deposit not accepted intent=%s code=%s", intent.id, exc.code)
+        return intent
+    if not _still_created(db, intent):
         return intent
     intent.status, intent.abliner_tx_id = "pending", deposit.id
     db.commit()
