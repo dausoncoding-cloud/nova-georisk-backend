@@ -343,6 +343,55 @@ def test_monthly_grant_runs_once_per_month_and_unused_credits_expire(db_session,
     assert ledger.balances(db_session, t.sub.id).monthly == 20
 
 
+def _months_after(start, count):
+    """The billing periods after `start`, in order, on the billing calendar (BILLING_TIMEZONE)."""
+    periods, cursor = [], start
+    for _ in range(count):
+        cursor = ledger.next_period(cursor)
+        periods.append(cursor)
+    return periods
+
+
+def _noon_of(period):
+    return ledger.period_start(period) + timedelta(hours=12)
+
+
+def test_roll_over_writes_a_skipped_month(db_session, monkeypatch):
+    monkeypatch.setattr(get_settings(), "billing_monthly_credits_roll_over", True)
+    t = _tenant(db_session, "billing-skip", credits=10)
+    first = ledger.period_of(datetime.now(timezone.utc))
+    missed, later = _months_after(first, 2)
+    sub = ledger.lock_subscription(db_session, t.sub.id)
+    ledger.ensure_period(db_session, sub, datetime.now(timezone.utc))   # month N (the subscription started yesterday)
+    db_session.commit()
+    sub = ledger.lock_subscription(db_session, t.sub.id)
+    ledger.ensure_period(db_session, sub, _noon_of(later))   # nothing happened in month N+1
+    ledger.ensure_period(db_session, sub, _noon_of(later))   # idempotent
+    db_session.commit()
+    assert [g.period for g in _entries(db_session, t.sub, "monthly_grant")] == [first, missed, later]
+    assert not _entries(db_session, t.sub, "expiry")
+    assert ledger.balances(db_session, t.sub.id) == ledger.Balances(monthly=30, top_up=0)
+
+
+def test_roll_over_catch_up_stops_at_the_cap_then_grants_the_current_month(db_session, monkeypatch):
+    monkeypatch.setattr(get_settings(), "billing_monthly_credits_roll_over", True)
+    assert ledger.MAX_CATCH_UP_MONTHS == 12
+    t = _tenant(db_session, "billing-cap", credits=10)
+    first = ledger.period_of(datetime.now(timezone.utc))
+    after = _months_after(first, 15)                          # a gap of 15 months, longer than the cap
+    sub = ledger.lock_subscription(db_session, t.sub.id)
+    ledger.ensure_period(db_session, sub, datetime.now(timezone.utc))   # month N (the subscription started yesterday)
+    db_session.commit()
+    sub = ledger.lock_subscription(db_session, t.sub.id)
+    ledger.ensure_period(db_session, sub, _noon_of(after[-1]))
+    db_session.commit()
+    periods = [g.period for g in _entries(db_session, t.sub, "monthly_grant")]
+    # N, then the 12 months after it (the cap), then the current month; months N+13 and N+14 are not written.
+    assert periods == [first, *after[:12], after[-1]]
+    assert after[12] not in periods and after[13] not in periods
+    assert ledger.balances(db_session, t.sub.id) == ledger.Balances(monthly=140, top_up=0)
+
+
 def test_warnings_at_75_90_and_100_percent_are_recorded_once_per_month(client, db_session, enforced):
     t = _tenant(db_session, "billing-thresholds", credits=10)
     levels = []
