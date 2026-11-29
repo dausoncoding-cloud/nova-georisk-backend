@@ -188,3 +188,7 @@ The difference is mostly the artifacts base archive (1.49 GB) in `backup/`. Free
 - The candidate check was stricter than the template: no `ABLINER_*` name at all.
 - Untouched by instruction: certbot, the r10–r14 rollback files, `nova-ops` contents, the held cleanup items, edge nginx. Not run: the reconcile cron install, `set_abliner_secrets.py`, any Abliner call.
 - Template checklist (`~/frris-guide-data/r14-deploy/tpl/CHECKLIST.md`) ticked for r15; the reconcile cron item is N/A (not installed). The Abliner values item: no value present, as expected.
+
+## 14. After the tag: test-only branch merged (not deployed)
+
+`test/r6-billing-catchup` `3d5f321` (Session 2, based on `274520f`) adds tests only: `tests/integration/test_billing_credits.py` (roll-over writes a skipped month; catch-up stops at the 12-month cap, then grants the current month) and `tests/integration/test_abliner_webhooks.py` (today's behaviour for an empty and a missing transaction type, webhook and reconcile). This answers the reviewer's should-fix item 1 (missing roll-over test). No app code, docs or existing assertion changed. Trial merge on `784f06d`: integration **593 passed** with enforcement OFF and ON (585 before; +8 = 3 webhook tests × 2 modes, plus 2 roll-over tests; the collected test list before and after differs only by these 8). Merged with `--no-ff` as `683dfde`, **after** the tag, so `firris-science-2-r15` still marks exactly the deployed `96c0ed9`.
