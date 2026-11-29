@@ -1120,3 +1120,45 @@ def test_r62_1_reconcile_type_handling(client, db_session, name, fields, expecte
         assert intent.status == "pending" and intent.review_reason is None and intent.payment_id is None
         assert db_session.get(IntegrationStatus, "abliner").last_error_code == "reconcile_foreign_items"
         assert not _payments(db_session, intent) and _credits(db_session, intent) == 0
+
+
+# --- Pin today's behaviour for an empty and a missing type (test only, no code change) ----------------------------
+
+def test_an_empty_type_goes_to_review_and_a_missing_type_is_ignored_by_the_webhook(client, db_session):
+    t = _tenant(db_session, "abw-type-pin-webhook")
+    empty = _intent(db_session, t)
+    payload = _event(empty)
+    payload["data"]["type"] = ""
+    assert _send(client, payload).json() == {"status": "ok"}
+    assert db_session.get(AblinerWebhookEvent, payload["id"]).outcome == "review"
+    _assert_type_review(client, db_session, empty, "")
+
+    missing = _intent(db_session, _tenant(db_session, "abw-type-pin-webhook-missing"))
+    payload = _event(missing)
+    del payload["data"]["type"]
+    assert _send(client, payload).json() == {"status": "ok"}
+    assert db_session.get(AblinerWebhookEvent, payload["id"]).outcome == "ignored"
+    db_session.expire_all()
+    missing = db_session.get(PaymentIntent, missing.id)
+    assert missing.status == "pending" and missing.review_reason is None and missing.payment_id is None
+    assert not _payments(db_session, missing) and _credits(db_session, missing) == 0
+
+
+@pytest.mark.parametrize("case", ["empty", "missing"])
+def test_reconcile_sends_an_empty_type_to_review_and_accepts_a_missing_type(client, db_session, case):
+    t = _tenant(db_session, f"abw-type-pin-reconcile-{case}")
+    intent = _intent(db_session, t, age_minutes=5)
+    item = _remote_item(intent, "completed")
+    if case == "empty":
+        item["type"] = ""
+    else:
+        del item["type"]
+    remote = Remote()
+    remote.items = {intent.reference: [item]}
+    expected = "review" if case == "empty" else "settled"
+    assert reconcile.run(db_session, remote.client(), apply=True).counts == {expected: 1}
+    db_session.refresh(intent)
+    if case == "empty":
+        _assert_type_review(client, db_session, intent, "")
+    else:
+        assert intent.status == "completed" and len(_payments(db_session, intent)) == 1 and _credits(db_session, intent) == 10
