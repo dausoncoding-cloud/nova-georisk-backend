@@ -125,6 +125,62 @@ Test counts (sequential, one suite at a time, 2026-11-28; integration through `d
 
 No failures, no skips added, no assertion weakened. `nginx -t` (nginx:1.27-alpine, throwaway container, stub certificates) passes for `deploy/nginx/production-edge/*.conf` and for the gateway `deploy/nginx/conf.d/*.conf`. OpenAPI regeneration changes nothing on either head. The docs-only commit after these runs changes no code.
 
+### 4.6 Fix round r6 (2026-11-28): reconcile and webhook hardening
+
+Branch `fix/r6-abliner-hardening` off `main` `5e214cb` (r14). Each item is its own commit with tests that fail before and pass after, except where a row says a test is a guard that already passed. No assertion was weakened, and Abliner was never called.
+
+| Item | Change | Commit | Files | Test |
+|---|---|---|---|---|
+| 1 Amount handling | One rule, `settlement.amount_of`, for reconciliation and the webhook. It uses `data.amount`; if that is missing, `amount_cents / 100` only when it divides evenly. If both are present and disagree, or neither is usable (missing, fractional, not a number), the intent goes to review with the reason and gets no credit | `6aa3fed` | `app/services/abliner/settlement.py`, `reconcile.py`, `webhooks.py` | `test_abliner_webhooks.py::test_r6_1_reconcile_amount_handling[*]`, `::test_r6_1_webhook_amount_handling[*]` (amount only, amount_cents only, uneven amount_cents, both equal, both different, neither), `::test_r6_1_amount_rule` |
+| 2 Deposit-create 409s | `409 request_in_progress` is treated as an uncertain outcome: the intent stays `pending_unknown` and reconciliation decides. `409 idempotency_conflict` stays a definite rejection (`failed`, `payment_in_progress`) and writes the audit entry `abliner.idempotency_conflict`. HTTP 200 and 201 are both success (no code change was needed; the tests confirm it). The operator test payment follows the same rules | `6c125f9` | `app/services/abliner/client.py`, `intents.py` | `test_abliner_payments.py::test_r6_2_*` (4), `tests/unit/test_abliner_client.py::test_r6_2_*` (2). The 200/201 tests passed before too, so they only confirm existing behaviour |
+| 3 Deposits only | The webhook stores `withdrawal.*` events, and any event whose `data.type` is not `"deposit"`, with outcome `ignored`; these never settle, review or alert. As a result `checkout.paid` (no `data.type`) is now always ignored | `2e20e7e` | `app/services/abliner/webhooks.py`, `docs/ABLINER_PAYMENTS_PLAN.md` | `test_abliner_webhooks.py::test_r6_3_non_deposit_events_are_stored_ignored_and_never_settle[*]` (5, including a `withdrawal.completed` carrying our reference), `::test_r6_3_a_withdrawal_never_touches_a_completed_payment` |
+| 4 Lookup by Abliner id | When the reference and idempotency-key lookups return nothing and the intent has an `abliner_tx_id`, reconciliation tries `GET /transactions?id=<abliner_tx_id>`. It keeps only items whose `id` equals ours; settlement then refuses an id match that carries someone else's reference (it goes to review) | `7890b92` | `app/services/abliner/client.py`, `reconcile.py` | `test_abliner_webhooks.py::test_r6_4_reconcile_finds_our_transaction_by_abliner_id[*]`, `::test_r6_4_an_id_match_with_another_reference_never_settles`. Guard tests that already passed before: `::test_r6_4_an_ignored_id_filter_never_hands_over_someone_elses_transaction`, `::test_r6_4_no_id_query_without_an_abliner_id` |
+
+Test counts at `7890b92` (sequential, one suite at a time, 2026-11-28; integration through `docker-compose.test.yml up`: seed, upgrade to head, `verify_phase05_schema.py`, then pytest):
+
+| Unit OFF | Unit ON | Integration OFF | Integration ON | Migration round trip |
+|---|---|---|---|---|
+| 1434 passed | 1434 passed | 509 passed | 509 passed | head `e8a0c2d4f6b1` → `f3b5d7e9a1c4` → `d7f9b1c3e5a8` (`phone_sha256` present) → `c5e7a9b1d3f6` (`payment_intents` absent) → head; schema verified both ways; one head |
+
+The two points r6 left open (reconciliation did not filter withdrawal-type items, and `reconcile._pick` fell back to `items[0]`) are closed by r6.1, item 2 below.
+
+The docs-only commit that adds this section changes no code.
+
+#### Fix round r6.1 (2026-11-28), on the same branches
+
+Each item is its own commit with tests that fail before and pass after; guards that already passed are named.
+
+| Item | Change | Commit | Files | Test |
+|---|---|---|---|---|
+| 1 Amount bound | The shared amount rule (`settlement.amount_of`, webhook and reconciliation) works on Decimals and refuses, before any integer is built, an amount whose absolute value is above TZS 3,000,000 (`REPORTED_MAX`, Abliner's documented maximum, equal to `intents.GATEWAY_MAX`) or `amount_cents` above 300,000,000: review with the reason "… is outside what Abliner allows (at most TZS 3,000,000)", no credit, and the event row stores no amount. A signed webhook with `"amount": 1e20`, `"1e400"`, 2^63 or a huge `amount_cents` raised a DataError on the event insert and answered 500; it now answers 200 `ok`. `"1e999999999"` cannot overflow (`copy_abs`, `ArithmeticError` caught) | `742eada` | `app/services/abliner/settlement.py` | `test_abliner_webhooks.py::test_r61_1_*` (webhook 8 cases, reconciliation 7, the rule). 30 failed before; the raw JSON number `1e400` (parsed as infinity) was already refused and is a guard |
+| 2 Reconcile tightening | Only our own deposit is used: `customer_reference` equals ours, or no reference and our `abliner_tx_id`; a `type`, when present, must be `deposit`. Otherwise no transaction is handed to settlement: the intent stays open and expires normally, and the Integrations status records `reconcile_foreign_items`. The "first returned item" fallback is removed. Plan §5 updated | `c320ce1` | `app/services/abliner/reconcile.py`, `docs/ABLINER_PAYMENTS_PLAN.md` | `test_abliner_webhooks.py::test_r61_2_a_foreign_item_leaves_the_intent_open_until_it_expires[*]` (5 cases, 10 failed before); guard `::test_r61_2_our_own_deposit_still_settles[*]`. Changed, as they relied on the fallback (expected "review" → "stays pending" plus the foreign status; every no-credit assertion kept, reasons in their docstrings): `::test_m3_a_reference_less_completed_deposit_of_a_common_amount_never_credits`, `::test_r6_4_an_id_match_with_another_reference_never_settles` |
+| 3 Subscription without a plan | `intents.offer()` answered `internal_plan` for `plan_key` NULL too, so the subscription page (frontend r6-5) showed "Not paid for" and hid the top-up card and the storage request. A missing plan now answers `no_plan` ("Contact NOVAREX to pay for this."); it is still never charged (POST refused with 409 `no_plan`). Response shape unchanged; no frontend code change. With no plan there is no price, so the top-up card says "Top-ups are not offered for this plan yet" (as before r6) | `55b6094`; frontend `0febba4` (test only) | `app/services/abliner/intents.py` | `test_abliner_payments.py::test_r61_3_a_subscription_without_a_plan_is_not_reported_as_the_internal_plan` (fails before); frontend `InternalPlan.test.tsx` "My subscription without a plan" (fails when fed the old `internal_plan` answer, passes with `no_plan`) |
+
+Test counts at `55b6094` (sequential, one suite at a time, 2026-11-28, 20:49–21:57 EAT):
+
+| Unit OFF | Unit ON | Integration OFF | Integration ON | Migration round trip |
+|---|---|---|---|---|
+| 1434 passed | 1434 passed | 557 passed | 557 passed | head `e8a0c2d4f6b1` → `f3b5d7e9a1c4` → `d7f9b1c3e5a8` (`phone_sha256` present) → `c5e7a9b1d3f6` (`payment_intents` absent) → head; schema verified both ways; one head |
+
+The docs-only commit that adds this subsection changes no code.
+
+#### Fix round r6.2 (2026-11-29), on the same branches
+
+Each item is its own commit with tests that fail before and pass after; guards that already passed are named. The frontend is unchanged (`0febba4`).
+
+| Item | Change | Commit | Files | Test |
+|---|---|---|---|---|
+| 1 Unexpected type is never silent | The type is compared case-insensitively after trimming (`settlement.unexpected_type`), so `Deposit` and ` deposit ` settle as deposits. A webhook event (`event_kind`) or a reconciliation item (`_ours`, `_pick`) that is ours (our `customer_reference`, or no reference and our `abliner_tx_id`) but whose type is present and is not `deposit` goes to review with no credit and the reason "Abliner reported a transaction of type '<type, cut to 30 characters>' for this payment, not a deposit; nothing was credited.", with an `abliner.review` audit row; the reason shows in the platform-admin review queue. On a payment already completed it raises an `abliner.alert` and keeps the credits. In reconciliation an odd-typed item of ours takes precedence over a proper deposit in the same listing. Events that are not ours stay ignored: `withdrawal.*` event names, a foreign reference (reconciliation records `reconcile_foreign_items`). A missing type is unchanged: accepted by reconciliation; the webhook still ignores an event without `data.type` (r6-3). An empty string counts as a present, unexpected type. This changes r6.1 item 2 for odd-typed items of ours (review instead of expiry). Consequence: such an intent is in review, so a later real deposit does not settle it automatically; a person decides. Plan §5 and the webhook routing line updated | `66678db` | `app/services/abliner/settlement.py`, `webhooks.py`, `reconcile.py`, `docs/ABLINER_PAYMENTS_PLAN.md` | `test_abliner_webhooks.py::test_r62_1_webhook_type_handling[*]` (8 cases: `Deposit`, ` deposit `, `mobile_deposit`, `withdrawal` type, a 48-character type, our id with no reference, `withdrawal.completed` with our reference, foreign reference with an odd type), `::test_r62_1_reconcile_type_handling[*]` (8 cases), `::test_r62_1_an_odd_type_on_a_completed_payment_raises_an_alert_and_keeps_the_credits`. 28 failed before; the `withdrawal.completed` and foreign-reference cases are guards. Moved, because they asserted the old silent outcome for an odd-typed item of ours (expected "ignored"/"expires" → "review"; every no-credit and no-settle assertion kept, a comment at each old place): the r6-3 case `("transaction.completed", "withdrawal")` and the r6.1 foreign cases our-reference-withdrawal, our-id-no-reference-withdrawal and our-reference-other-type. `R61_FOREIGN` gains the case other-reference-odd-type |
+| 2 Date-dependent grant test | `test_billing_credits.py::test_monthly_grant_runs_once_per_month_and_unused_credits_expire` moved the clock by `now + 32` and `now + 64` days. On a 2–5 day window each month (from 21:00 UTC the day before, e.g. 28 Nov 21:00 UTC to 29 Nov 20:00 UTC) the second step skips a billing month, roll-over catches up two months and the test failed with `30 == 20`. It now takes noon on the first of the next two months in the billing time zone (`ledger.period_start(ledger.next_period(...))`) and asserts they are consecutive months. Test only; no assertion changed or removed | `2641995` | `tests/integration/test_billing_credits.py` | Run with the process clock moved (`time-machine` installed only in the throwaway test container, not a project dependency) at today, 2026-11-30 20:59Z and 21:30Z, 2026-12-28 12:00Z, 2026-12-31 21:30Z, 2027-01-31 20:00Z, 2027-02-26 21:30Z, 2027-02-28 21:30Z: before, it failed at today, 28 Dec and 26 Feb; after, it passes at all 8. Siblings (`test_billing_credits`, `test_billing_accounts`, `test_platform_admin`, `test_expiry_decisions`, 73 tests) pass under 2026-12-31 21:30Z, 2027-02-28 21:30Z and 2026-12-28 12:00Z. A grep of the whole suite found no other "now + N days" month assumption; the remaining day counts are about days (`covers_until` today + 30, overdue today + 37/38, session ages) |
+
+Test counts at `2641995` (sequential, one suite at a time, 2026-11-29, 01:42–02:59 EAT):
+
+| Unit OFF | Unit ON | Integration OFF | Integration ON | Migration round trip |
+|---|---|---|---|---|
+| 1434 passed | 1434 passed | 585 passed | 585 passed | head `e8a0c2d4f6b1` → `f3b5d7e9a1c4` → `d7f9b1c3e5a8` (`phone_sha256` present) → `c5e7a9b1d3f6` (`payment_intents` absent) → head; schema verified both ways; one head |
+
+The docs-only commit that adds this subsection changes no code.
+
 ### 4.4 Rebase and tests
 
 - First rebase on `origin/main` `3568318` (r11): no textual conflict. Semantic conflicts resolved: M1 above; `e8a0c2d4f6b1` now revises `f3b5d7e9a1c4` (one linear head).

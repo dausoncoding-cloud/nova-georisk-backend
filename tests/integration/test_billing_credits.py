@@ -314,13 +314,18 @@ def test_queue_failure_is_refunded_even_with_the_flag_off(client, db_session, en
 def test_monthly_grant_runs_once_per_month_and_unused_credits_expire(db_session, monkeypatch):
     t = _tenant(db_session, "billing-grant", credits=10)
     now = datetime.now(timezone.utc)
+    # Fix round r6.2, item 2: the later moments are noon on the first of the next two months on the billing calendar
+    # (BILLING_TIMEZONE), not now + 32 / + 64 days, which skipped a month on some days (29 Nov + 32 = 31 Dec,
+    # + 64 = 1 Feb) and so granted an extra caught-up month with roll-over on (30 instead of 20).
+    next_month = ledger.period_start(ledger.next_period(ledger.period_of(now))) + timedelta(hours=12)
+    month_after = ledger.period_start(ledger.next_period(ledger.period_of(next_month))) + timedelta(hours=12)
+    assert ledger.period_of(month_after) == ledger.next_period(ledger.period_of(next_month))
     sub = ledger.lock_subscription(db_session, t.sub.id)
     for _ in range(3):
         ledger.ensure_period(db_session, sub, now)
     ledger.append_entry(db_session, sub, kind="top_up", bucket="top_up", amount=10, key="topup:test")
     db_session.commit()
     assert len(_entries(db_session, t.sub, "monthly_grant")) == 1
-    next_month = now + timedelta(days=32)
     sub = ledger.lock_subscription(db_session, t.sub.id)
     ledger.ensure_period(db_session, sub, next_month)
     ledger.ensure_period(db_session, sub, next_month)
@@ -333,7 +338,7 @@ def test_monthly_grant_runs_once_per_month_and_unused_credits_expire(db_session,
 
     monkeypatch.setattr(get_settings(), "billing_monthly_credits_roll_over", True)
     sub = ledger.lock_subscription(db_session, t.sub.id)
-    ledger.ensure_period(db_session, sub, now + timedelta(days=64))
+    ledger.ensure_period(db_session, sub, month_after)
     db_session.commit()
     assert ledger.balances(db_session, t.sub.id).monthly == 20
 

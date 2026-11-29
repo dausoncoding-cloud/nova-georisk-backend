@@ -110,8 +110,9 @@
       - a duplicate gets 200 `{"status": "duplicate"}` immediately;
       - the unique key makes parallel duplicates safe (the loser gets 200 duplicate).
    6. **Parse and route:**
+      - Only deposits (fix round r6, item 3): a `withdrawal.*` event, or an event without a `data.type`, is stored with outcome `ignored`, answered 200 and never looked up or settled, even when it carries one of our references. The type is compared case-insensitively after trimming (`Deposit`, ` deposit ` are deposits). Any other type on a transaction of ours (our reference, or no reference and our Abliner id) goes to **review** with the type (first 30 characters) in the reason and no credit; on a completed payment also an `abliner.alert`. On anyone else's transaction it is ignored (fix round r6.2, item 1).
       - `transaction.completed` / `transaction.failed`: find the intent by `data.customer_reference` (our reference), falling back to `data.id` / `abliner_tx_id`.
-      - `checkout.paid` (conflict c): accepted if it arrives and matched by `reference`. We don't create checkouts, so normally there's no match; it is recorded and ignored, never required.
+      - `checkout.paid` (conflict c): it has no `data.type`, so since r6 it is always recorded and ignored. We don't create checkouts.
       - Unknown events or references: recorded, 200, no action.
    7. **Settle inline** under the intent row lock (§4). Typically under 200 ms, inside Abliner's 8 s window. If settling fails unexpectedly, the event is stored with outcome `error` and the answer is **503**, so Abliner's retries (about 2 s and 5 s later) settle it: a redelivery whose stored row is `error` is processed again, any other stored outcome stays a duplicate (security review round 4, item 1). Reconciliation remains the safety net after the last retry.
    8. **Answer:** 200 `{"status": "ok"}`.
@@ -148,7 +149,7 @@
 
 **Selection:** intents in `pending` / `pending_unknown` older than 3 minutes (`ABLINER_RECONCILE_MIN_AGE_MINUTES`), oldest first. At most 50 per run, well under Abliner's 120 read requests per minute.
 
-**For each intent:** `GET /api/v1/transactions?customer_reference=<ref>`, falling back to `?idempotency_key=`.
+**For each intent:** `GET /api/v1/transactions?customer_reference=<ref>`, falling back to `?idempotency_key=`, then `?id=<abliner_tx_id>` when we have one (fix round r6, item 4). Only **our own transaction** is used (fix round r6.1, item 2): its `customer_reference` equals ours, or it has no reference and its `id` is our `abliner_tx_id`. A `type`, when present, must be `deposit` (case-insensitive, trimmed); ours with any other type goes to **review** with the type in the reason, no credit (fix round r6.2, item 1). A missing type is accepted.
 
 | Remote result | Action |
 |---|---|
@@ -156,6 +157,7 @@
 | `failed` | Mark failed |
 | `pending`, empty or unknown, and the intent is **30 minutes** old or more (`ABLINER_INTENT_EXPIRY_MINUTES`) | `expired` (no credits). The customer sees "not completed within 30 minutes, so nothing was added". |
 | `pending`, empty or unknown, younger | Leave it |
+| Only transactions that are not ours (another reference, or a reference-less one with another id) | Treated as no result: never handed to settlement, never credited; the intent stays open and expires as above. The Integrations status records `reconcile_foreign_items` |
 | Network or 5xx | Leave it and record the last error; at 30 minutes it expires all the same |
 | A `completed` arriving later for an `expired` or `failed` intent (webhook or reconciliation) | `review`, never a silent credit (owner decision) |
 
@@ -254,7 +256,7 @@ A refused deposit (an Abliner 4xx with no `transaction_id`) marks the intent `fa
   - a bad signature: 401 and nothing stored;
   - an amount mismatch: `review` and no credits;
   - an unknown reference: 200 and ignored;
-  - `checkout.paid`: accepted and harmless.
+  - `checkout.paid` and `withdrawal.*`: recorded as `ignored`, never settled.
 - **Ordering:** webhook before reconciliation (the cron finds the intent terminal), and reconciliation before the webhook (the webhook is a duplicate settlement and is idempotent).
 - **Race:** the webhook and the cron run in two real parallel connections, and exactly one payment results.
 - **Plan renewal:** `covers_from` / `covers_until` follow the last paid day, and an expired subscription is reactivated by the payment, as today.
@@ -336,7 +338,7 @@ A refused deposit (an Abliner 4xx with no `transaction_id`) marks the intent `fa
 | a | Deposit signing is in the documentation's Quickstart, but not in its examples or in the AI guide | Always sign; a 401 `invalid_request_signature` maps to `gateway_misconfigured` and an operator alert |
 | a2 | Which secret signs requests (documentation Quickstart vs its own Authentication section) | The webhook secret, as the code sample shows. If live testing returns 401 `invalid_request_signature`, it's a one-line switch, flagged for the TZS 500 test. |
 | b | Control numbers and Checkout: Checkout needs an Abliner account; for control numbers the documentation says Mobile Money payers don't need one, but a fee is added | Not used in v1. Mobile Money USSD push is the only path. Control numbers could be a later fallback for the "contact NOVAREX" amounts. |
-| c | `checkout.paid` only in the Checkout section | Accepted and recorded if it arrives, never required (we don't create checkouts) |
+| c | `checkout.paid` only in the Checkout section | Recorded as `ignored` if it arrives, never settled (we don't create checkouts; r6 settles deposits only) |
 | d | Callback URL location in the dashboard (API Keys vs API Applications) | Also sent per request as `callback_url`, which overrides the dashboard (both sources agree) |
 | e | `x-webhook-id`: header vs payload `id` | Dedupe on the header, falling back to the payload `id`; both stored |
 | f | Transaction ID shapes differ (`tx_…` in the deposit response, a UUID in the webhook `data.id`) | Correlate on our `reference` (`customer_reference`); store both IDs |

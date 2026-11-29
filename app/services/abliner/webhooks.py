@@ -2,7 +2,12 @@
 
 Order: secret configured -> timestamp within ±300 s -> hex HMAC-SHA256 over "<timestamp>.<raw body>" keyed with
 ABLINER_WEBHOOK_SECRET, compared in constant time on bytes -> dedupe on the webhook ID -> settle under the
-intent row lock. Nothing is parsed or stored before the signature is verified. Nothing from the request
+intent row lock. Only deposits are settled (fix round r6, item 3): a withdrawal.* event, or an event without a
+data.type (checkout.paid included: we create no checkouts), is stored with outcome "ignored" and never looked up
+or settled, even when it carries one of our references. The type is compared case-insensitively after trimming;
+any other type on a transaction of ours goes to review with the type in the reason, no credit (r6.2, item 1), and
+on anyone else's transaction is ignored. Nothing is parsed or stored before
+the signature is verified. Nothing from the request
 (body, headers, phone numbers) is logged; only the webhook, intent and Abliner IDs.
 """
 from __future__ import annotations
@@ -12,7 +17,7 @@ import hmac
 import json
 import logging
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 
 from sqlalchemy.exc import IntegrityError
@@ -66,13 +71,6 @@ def verify(raw_body: bytes, headers, *, now: float | None = None) -> None:
         raise Rejected(401, "invalid_signature")
 
 
-def _int(value) -> int | None:
-    try:
-        return int(value) if value is not None and not isinstance(value, bool) else None
-    except (TypeError, ValueError):
-        return None
-
-
 def _time(value) -> datetime | None:
     try:
         return datetime.fromisoformat(str(value).replace("Z", "+00:00")) if value else None
@@ -82,19 +80,37 @@ def _time(value) -> datetime | None:
 
 def _remote(payload: dict) -> tuple[str | None, settlement.Remote]:
     event = str(payload.get("event") or "")[:60] or None
-    if event == "checkout.paid":  # documented only in Abliner's Checkout section; accepted, never relied on
+    if event == "checkout.paid":  # Abliner's Checkout section; its fields are stored, but it is never settled (r6-3)
+        amount, problem = settlement.amount_of(payload)
         return event, settlement.Remote(status="completed", tx_id=str(payload.get("id") or "")[:80] or None,
-                                        amount=_int(payload.get("amount")), currency=payload.get("currency"),
+                                        amount=amount, amount_problem=problem, currency=payload.get("currency"),
                                         reference=str(payload.get("reference") or "")[:80] or None,
                                         completed_at=_time(payload.get("paid_at")), event=event)
     data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
     remote_status = str(data.get("status") or ("completed" if event == "transaction.completed" else
                                                "failed" if event == "transaction.failed" else ""))[:30]
+    amount, problem = settlement.amount_of(data)
     return event, settlement.Remote(
-        status=remote_status, tx_id=str(data.get("id") or "")[:80] or None, amount=_int(data.get("amount")),
+        status=remote_status, tx_id=str(data.get("id") or "")[:80] or None, amount=amount, amount_problem=problem,
         currency=data.get("currency"), reference=str(data.get("customer_reference") or "")[:80] or None,
         provider_reference=str(data.get("provider_reference") or "")[:120] or None,
         completed_at=_time(data.get("completed_at")), event=event)
+
+
+def event_kind(event: str | None, payload: dict) -> str:
+    """Fix round r6, item 3 and r6.2, item 1. "ignore": a withdrawal.* event, an event without data, or data with no
+    type (never settled, stored as ignored); "deposit": data.type is "deposit" (case-insensitive, trimmed);
+    "unexpected": any other type, which goes to review when the transaction is ours and is ignored otherwise."""
+    if (event or "").lower().startswith("withdrawal."):
+        return "ignore"
+    data = payload.get("data")
+    if not isinstance(data, dict) or data.get("type") is None:
+        return "ignore"
+    return "deposit" if settlement.unexpected_type(data["type"]) is None else "unexpected"
+
+
+def is_deposit_event(event: str | None, payload: dict) -> bool:
+    return event_kind(event, payload) == "deposit"
 
 
 def _find(db: Session, remote: settlement.Remote) -> tuple[PaymentIntent | None, list[PaymentIntent]]:
@@ -156,7 +172,17 @@ def process(db: Session, raw_body: bytes, headers) -> Outcome:
             return Outcome("duplicate", "duplicate")
         logger.info("Abliner webhook redelivered after a settlement error webhook=%s", webhook_id)
     integration_status.webhook(db, "abliner", event)
+    kind = event_kind(event, payload)
+    if kind == "ignore":
+        record.outcome = "ignored"
+        db.commit()
+        logger.info("Abliner webhook ignored, not a deposit webhook=%s event=%s", webhook_id, event)
+        return Outcome("ok", "ignored")
+    if kind == "unexpected":
+        remote = replace(remote, unexpected_type=settlement.unexpected_type(payload["data"]["type"]))
     intent, others = _find(db, remote)
+    if intent is not None and remote.unexpected_type is not None and not settlement.belongs_to(intent, remote):
+        intent, others = None, []  # an odd type on someone else's transaction: not ours, ignored
     if intent is None:
         record.outcome = "ignored"
         db.commit()

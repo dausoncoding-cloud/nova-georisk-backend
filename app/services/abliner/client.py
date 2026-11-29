@@ -6,6 +6,7 @@
   body is serialised once; the same bytes are signed and sent.
 - One HTTP attempt per call, never an automatic retry with a new Idempotency-Key. Timeouts: connect 5 s,
   read 15 s.
+- Any 2xx with a JSON object that is not {"status": "error"} is success (200 and 201 both seen in Abliner's docs).
 - No secret, phone number, body or header ever reaches a log line, an exception message or repr().
 """
 from __future__ import annotations
@@ -22,6 +23,10 @@ import httpx
 from app.core.config import get_settings
 
 TIMEOUT = httpx.Timeout(20.0, connect=5.0, read=15.0)
+# Error codes after which a push may already have been sent (fix round r6, item 2).
+IN_PROGRESS_CODES = frozenset({"request_in_progress"})
+# A definite refusal of the Idempotency-Key itself: recorded in the platform audit as well (fix round r6, item 2).
+IDEMPOTENCY_CONFLICT = "idempotency_conflict"
 
 
 class AblinerError(Exception):
@@ -90,8 +95,11 @@ class AblinerClient:
         if response.status_code >= 400 or not isinstance(payload, dict) or payload.get("status") == "error":
             payload = payload if isinstance(payload, dict) else {}
             code = str(payload.get("code") or ("rate_limited" if response.status_code == 429 else f"http_{response.status_code}"))
+            # Fix round r6, item 2: "request_in_progress" means Abliner is still handling this Idempotency-Key, so a
+            # push may already be on the phone: uncertain, like a timeout. Reconciliation decides.
             raise AblinerError(code[:60], response.status_code, retryable=bool(payload.get("retryable")),
-                               transaction_id=str(payload["transaction_id"])[:80] if payload.get("transaction_id") else None)
+                               transaction_id=str(payload["transaction_id"])[:80] if payload.get("transaction_id") else None,
+                               uncertain=code in IN_PROGRESS_CODES)
         return payload
 
     def create_deposit(self, *, amount: int, phone: str, reference: str, idempotency_key: str,
@@ -110,9 +118,11 @@ class AblinerClient:
         return Deposit(id=str(data["id"])[:80] if data.get("id") else None, status=str(data.get("status") or "pending"),
                        replay=bool(data.get("idempotent_replay") or payload.get("idempotent_replay")))
 
-    def transactions(self, *, customer_reference: str | None = None, idempotency_key: str | None = None) -> list[dict]:
+    def transactions(self, *, customer_reference: str | None = None, idempotency_key: str | None = None,
+                     transaction_id: str | None = None) -> list[dict]:
         params = {key: value for key, value in (("customer_reference", customer_reference),
-                                                 ("idempotency_key", idempotency_key)) if value}
+                                                 ("idempotency_key", idempotency_key),
+                                                 ("id", transaction_id)) if value}
         payload = self._request("GET", "/transactions", params={**params, "limit": 10})
         data = payload.get("data")
         return [item for item in data if isinstance(item, dict)] if isinstance(data, list) else []

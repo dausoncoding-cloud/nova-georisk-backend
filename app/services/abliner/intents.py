@@ -20,9 +20,9 @@ from app.core.http import PublicAPIError
 from app.models.abliner import OPEN_STATUSES, PaymentIntent
 from app.models.platform import BillingPlan, OrganizationSubscription
 from app.services.abliner import phone as phones
-from app.services.abliner.client import AblinerClient, AblinerError
+from app.services.abliner.client import IDEMPOTENCY_CONFLICT, AblinerClient, AblinerError
 from app.services.abliner.errors import map_error
-from app.services.billing import catalogue, ledger, vat
+from app.services.billing import audit, catalogue, ledger, vat
 from app.services.platform_admin.overview import paid_through
 
 logger = logging.getLogger(__name__)
@@ -62,7 +62,9 @@ def _unavailable(purpose: str, code: str, message: str = CONTACT, amount: int | 
 
 def offer(db: Session, subscription: OrganizationSubscription, purpose: str, today: date | None = None) -> Offer:
     plan = db.get(BillingPlan, subscription.plan_key) if subscription.plan_key else None
-    if plan is None or plan.is_internal:
+    if plan is None:  # r6.1 item 3: no plan is not the Internal plan (the page would hide top-ups and storage)
+        return _unavailable(purpose, "no_plan")
+    if plan.is_internal:
         return _unavailable(purpose, "internal_plan", "The Internal plan is not paid for.")
     if not catalogue.plan_on_current_catalogue(plan):
         # Security review M2: prices from an earlier catalogue file are never charged by Mobile Money. The owner
@@ -101,6 +103,30 @@ def _reference(intent_id: uuid.UUID) -> str:
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _not_accepted(db: Session, intent: PaymentIntent, exc: AblinerError) -> None:
+    """Record Abliner's refusal or uncertain answer on the intent (the caller commits).
+    - uncertain (timeout, network, unreadable reply, 409 request_in_progress) or a transaction id in the error ->
+      pending_unknown: a push may be on the phone, reconciliation decides;
+    - 409 idempotency_conflict -> failed, a definite rejection, plus an `abliner.idempotency_conflict` audit row
+      (our key is new for every intent, so this should never happen; fix round r6, item 2);
+    - anything else -> failed."""
+    mapped = map_error(exc.code, exc.http_status)
+    intent.abliner_tx_id = exc.transaction_id
+    if exc.code == IDEMPOTENCY_CONFLICT:
+        intent.status, intent.failure_code = "failed", mapped.code
+        db.flush()
+        audit.record(db, audit.Actor(user_id=None, label="system:abliner"), "abliner.idempotency_conflict",
+                     reason=f"Abliner refused this payment's Idempotency-Key (HTTP {exc.http_status or '-'} "
+                            f"{IDEMPOTENCY_CONFLICT}); the payment failed (Abliner {exc.transaction_id or '-'})",
+                     organization_id=intent.organization_id, target_type="payment_intent", target_id=intent.id,
+                     current={"code": exc.code, "http_status": exc.http_status, "abliner_tx_id": exc.transaction_id,
+                              "purpose": intent.purpose})
+    elif exc.uncertain or exc.transaction_id:
+        intent.status, intent.failure_code = "pending_unknown", None
+    else:
+        intent.status, intent.failure_code = "failed", mapped.code
 
 
 def create(db: Session, *, organization_id: uuid.UUID, user_id: uuid.UUID, subscription_id: uuid.UUID, purpose: str,
@@ -154,10 +180,7 @@ def create(db: Session, *, organization_id: uuid.UUID, user_id: uuid.UUID, subsc
                                         callback_url=get_settings().abliner_callback_url)
     except AblinerError as exc:
         mapped = map_error(exc.code, exc.http_status)
-        if exc.uncertain or exc.transaction_id:
-            intent.status, intent.abliner_tx_id = "pending_unknown", exc.transaction_id
-        else:
-            intent.status, intent.failure_code = "failed", mapped.code
+        _not_accepted(db, intent, exc)
         db.commit()
         logger.warning("Abliner deposit not accepted intent=%s code=%s", intent.id, exc.code)
         if intent.status == "pending_unknown":
@@ -177,7 +200,6 @@ def create_test(db: Session, *, admin_user_id: uuid.UUID, subscription_id: uuid.
                 client: AblinerClient) -> PaymentIntent:
     """The owner's TZS 500 live test (operator CLI only, works before ABLINER_PAYMENTS_ENABLED is switched on).
     Adds no credits when it completes; audited as a test (abliner.test_payment)."""
-    from app.services.billing import audit
     from app.services.platform_admin.access import live_grant
 
     if live_grant(db, admin_user_id) is None:
@@ -211,9 +233,7 @@ def create_test(db: Session, *, admin_user_id: uuid.UUID, subscription_id: uuid.
                                         idempotency_key=intent.idempotency_key,
                                         callback_url=get_settings().abliner_callback_url)
     except AblinerError as exc:
-        intent.status = "pending_unknown" if (exc.uncertain or exc.transaction_id) else "failed"
-        intent.failure_code = None if intent.status == "pending_unknown" else map_error(exc.code, exc.http_status).code
-        intent.abliner_tx_id = exc.transaction_id
+        _not_accepted(db, intent, exc)
         db.commit()
         logger.warning("Abliner test deposit not accepted intent=%s code=%s", intent.id, exc.code)
         return intent
