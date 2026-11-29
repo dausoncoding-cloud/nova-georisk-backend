@@ -140,3 +140,15 @@ The files were classified by comparing a hash only; no value was printed. All ar
 4. Tag `firris-science-2-r12`.
 5. Measure one real Rufiji run: peak memory per container, run time, the equality check above (any difference means rollback), and the API idle level.
 6. Report the post-A peak, so that B can be decided.
+
+## 8. Later releases (one Rufiji run each unless noted; details in each deploy record)
+
+Owner decision after r13: **option 1 only**. Sample the cache-free worker memory (cgroup `memory.stat anon`) next to `docker stats`, every release. No re-measure of r12 with a temporary worker, and no change to the 640 MiB limit.
+
+| Release | Run time | Worker peak, `docker stats` | **Cache-free peak (anon)** | Limit hits (after − before) | OOM kills | Record |
+|---|---|---|---|---|---|---|
+| r13 (3 runs) | 270 / 242 / 242 s | 572 / 588 / 560 MiB | not sampled | 1,248 / 985 / 1,479 | 0 | `FRRIS_PRODUCTION_DEPLOY_RECORD_R13.md` §12 |
+| r14 | 258 s | 536 MiB | **491 MiB** | 846 | 0 | `FRRIS_PRODUCTION_DEPLOY_RECORD_R14.md` §9 |
+| r15 | 234 s | 580 MiB | **504 MiB** | 873 | 0 | `FRRIS_PRODUCTION_DEPLOY_RECORD_R15.md` §9 |
+
+Reading: the working set without page cache stays about 135–150 MiB below the limit. The gap to `docker stats` is file cache, which the kernel reclaims at the limit; that reclaim is what "limit hits" counts. r14 and r15 add no science code, so the r14 → r15 difference (+13 MiB anon) is read as run-to-run variance. No resize proposed.
