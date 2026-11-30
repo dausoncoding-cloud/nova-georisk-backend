@@ -150,5 +150,6 @@ Owner decision after r13: **option 1 only**. Sample the cache-free worker memory
 | r13 (3 runs) | 270 / 242 / 242 s | 572 / 588 / 560 MiB | not sampled | 1,248 / 985 / 1,479 | 0 | `FRRIS_PRODUCTION_DEPLOY_RECORD_R13.md` §12 |
 | r14 | 258 s | 536 MiB | **491 MiB** | 846 | 0 | `FRRIS_PRODUCTION_DEPLOY_RECORD_R14.md` §9 |
 | r15 | 234 s | 580 MiB | **504 MiB** | 873 | 0 | `FRRIS_PRODUCTION_DEPLOY_RECORD_R15.md` §9 |
+| r16 | 258 s | 608 MiB | **472 MiB** | 496 | 0 | `FRRIS_PRODUCTION_DEPLOY_RECORD_R16.md` §10 |
 
-Reading: the working set without page cache stays about 135–150 MiB below the limit. The gap to `docker stats` is file cache, which the kernel reclaims at the limit; that reclaim is what "limit hits" counts. r14 and r15 add no science code, so the r14 → r15 difference (+13 MiB anon) is read as run-to-run variance. No resize proposed.
+Reading: the working set without page cache stays about 135–150 MiB below the limit. The gap to `docker stats` is file cache, which the kernel reclaims at the limit; that reclaim is what "limit hits" counts. r14 to r16 add no science code, so the differences (r14 → r15 +13 MiB anon, r15 → r16 −32 MiB) are read as run-to-run variance. No resize proposed.
