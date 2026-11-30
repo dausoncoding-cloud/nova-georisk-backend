@@ -15,7 +15,7 @@
 | Merge | **fast-forward** of `main` to `1150e16` (no merge commit) |
 | Migrations | **none**: no file under `app/db/migrations/versions` changed; production head stays `e8a0c2d4f6b1` |
 | Frontend | unchanged; production gateway stays `c1b28e6` (r15) |
-| Tag `firris-science-2-r16` | at the deployed backend commit (section 8) |
+| Tag `firris-science-2-r16` | at **`1150e16`**, the deployed backend commit (this record and the payments-record update are later docs commits on `main`) |
 
 The deployed image is built from `git archive 1150e16`, so the tag is exactly the deployed code. `deploy/`, `Dockerfile`, `.dockerignore` and the requirements are unchanged since r15.
 
@@ -85,3 +85,91 @@ The cutover writes `compose.active.json` from `compose.candidate.json`. In r16:
 3. After activation, `cutover.py` reads the new api and worker environment in memory only (`docker inspect --format '{{json .Config.Env}}'`, never logged) and compares both values with the previous compose; any difference, a missing name, an extra `ABLINER_*` name or enforcement not `false` triggers the automatic rollback (which restores the r15 compose, values included).
 4. The r15 scripts wrote full `docker inspect` output to private log files; with the values now in the environment, r16's cutover inspects only `State` and `Image`, so no value is written to any new file.
 5. Rollback is safe for the values: the r15 compose it restores holds them.
+
+## 6. Phase A (2026-11-30, UTC)
+
+| Step | Result |
+|---|---|
+| Release folder | `/home/deploy/nova-releases/r16-1150e16-20261130`; source is `git archive 1150e16` (the only `.env*` in it is `.env.example`, a template); the checksums of all 13 transferred files are equal on both ends |
+| Rollback tag | `nova-georisk-backend:rollback-before-r16` = r15 `sha256:8ae1d753663c…` = the running api, worker and bff |
+| Build (tmux `r16-build`) | `nova-georisk-backend:r16-1150e16-20261130` = **`sha256:5967ed6fc65b3e5f57b4aabb3065ba7f9c2964758459d360cdd4e3bebcb39edd`** (label `1150e1698ddc…`), 6 s (dependency layers cached); lowest available memory 1,100 MB; disk free after 6,914,904,064 B |
+| Image gates (throwaway containers, `--network none`, no production env) | OpenAPI `5d8bafb6…` = the tested hash; `pip freeze` identical to r15; migration file list identical to r15; defaults: payments `False`, no key, no secret, grace unset, enforcement `False`, deposit timeouts connect 10 / read 45 / total 60, other calls 5 / 15; httpx and httpcore in the quiet loggers |
+| Secrets in the image | no `.env`, `.env.*`, `*.key`, `*.p12`, `id_rsa*` or `*.pem` except `/usr/lib/ssl/cert.pem`, a symlink to the system CA bundle; `/app` holds only `alembic.ini`, `app`, `outputs`, `requirements.txt`, `scripts` (the packaging check guards the COPY lines) |
+| Nginx | edge and gateway `nginx -t` OK; edge files unchanged (section 5); gateway not touched |
+| Candidate | only the three backend images differ from the live r15 compose (asserted); carry proof: `ABLINER_API_KEY` (73) and `ABLINER_WEBHOOK_SECRET` (70) in api and worker, candidate == previous compose == running r15 container: **True** for all four (section 5.1) |
+| Diag worker | healthy in 13.9 s, no version mismatch, 0 tasks received; its Redis key `_kombu.binding.diag_noop_r16_20261130t011642z` (db 3) deleted by name after the cutover; none left; Celery queue 0 |
+
+## 7. Phase B (tmux `r16-cutover`, 01:17:24 UTC)
+
+- 0 tasks queued or running before. Gates: broker empty, worker idle. Quiesced at 01:17:38.
+- Dump `production-20261130T0117Z.dump`: 5,194,292 B, 43 TABLE DATA entries, SHA-256 `a17cb9d37c328cbf…`. Artifacts incremental (against the step 2 base snapshot) 12,857 B in 0.9 s.
+- Alembic current == heads == `e8a0c2d4f6b1` (no migration).
+- New api, bff and worker healthy at 01:18:08; **API downtime 37.3 s** (r15: 50.8 s; shorter because the base archive was taken in step 2).
+- **Abliner carry check after activation:** api and worker `ABLINER_API_KEY` len 73 unchanged, `ABLINER_WEBHOOK_SECRET` len 70 unchanged (in-memory compare with the previous compose); no other `ABLINER_*` name; enforcement `false`.
+- `compose.active.json` = the r16 candidate (`cmp`), mode 600. **Result: activated, no rollback.**
+- **Off-server copy** of the cutover's dump, incremental and both snapshot files in `~/nova-backups/20261130-r16-cutover/`: `sha256sum -c` all 4 OK. No compose file copied.
+
+## 8. Post-deploy checks
+
+| Check | Result |
+|---|---|
+| Containers | api, bff, worker `sha256:5967ed6fc65b…` (r16); gateway `sha256:08e7cffdd2ac…` (r15, untouched); all healthy, 0 restarts; memory limits 512 / 448 / 640 / 96 MiB and log limits (json-file, 3 × 10 MB) unchanged |
+| Environment (names) | api and worker: `ABLINER_API_KEY`, `ABLINER_WEBHOOK_SECRET`, `BILLING_ENFORCEMENT_ENABLED=false`; bff: `BILLING_ENFORCEMENT_ENABLED=false` only; gateway: none. No payments flag, grace, seller or `ABLINER_DEPOSIT_*` name |
+| Error lines since activation | api 0, bff 0, worker 0, edge 0; gateway 1: its own healthcheck to the BFF at 01:17:53, inside the quiesce window (connection refused), expected |
+| Health, app, `/auth/session`; api host `/health` | 200 |
+| `/auth/login` | 302 to the identity provider (login via BFF) |
+| `/api/v1/results` without a session; api host `/api/v1/projects` | 401; 404 |
+| Worker | `inspect ping` 1 pong |
+| Result v10 own / other organization | 200 / **403** |
+| Tasks own / other | 200 / **403** |
+| Protected download `firris_pdf_report` (Range) own / other | **206** (16 B) / **403** |
+| External datasets own / other; source catalogue | 200 / **403**; 200 |
+| **Payments, flag unset** (NOVAREX owner through the API) | `POST /billing/abliner/payments` → **404 `payments_unavailable`**; offers 200, `enabled: false`, 2 offers, both `internal_plan`, **0 purchasable**; own payment list 200; `billing/summary` 200, `enforcement_enabled: false`, plan `frris_wrris.internal` only; customer offers without a session 401 |
+| Webhook | GET/PUT/DELETE **403** (edge); 70 KB POST **413**; empty POST **401 `invalid_timestamp`**; a POST with a current timestamp and a made-up signature **401 `invalid_signature`** (so unsigned or wrongly signed requests are rejected; no event row written) |
+| Rows (`nova-payments-test` and everything billing) | `organizations`, `organization_subscriptions`, entitlements, memberships, plans, prices, credit ledger, `payment_intents`, `payments`, `abliner_webhook_events`, `subscription_requests`: **byte-identical** to the pre-r16 snapshots (`after-r16/`) |
+| Audit logging | `access_audit` (17 rows; management actions only, none in this release) and `platform_audit` (53) present; the immutability triggers on `access_audit`, `platform_audit`, `payments`, `credit_ledger_entries` and `billing_plan_prices` present; no audit code changed in r16 |
+| Queue | the Rufiji run went QUEUED → RUNNING → COMPLETED; the duplicate submission (same idempotency key) returned the same task |
+
+## 9. Abliner readiness (no payment)
+
+- **Settings as resolved in the api** (stdin probe, numbers and lengths only): deposit timeout connect **10.0**, read **45.0**, write 10.0, pool 10.0, total **60.0**; other calls connect 5.0, read 15.0; `abliner_payments_enabled` **False**; enforcement False; grace days None; key length 73, webhook secret length 70.
+- **Connection test** (the existing `integrations.cli check --name abliner`, run once from stdin with the app's logging configured, because the CLI itself sets up no logging and the client's INFO line would otherwise be dropped): `configured: true`, `missing: []`, `enabled: false`, **`test: connected`**. One read-only `GET /balance`.
+- **Timed log line:** `Abliner HTTP GET /balance -> 200 in 5287 ms`: method, path template, status, milliseconds; no id, reference, phone or key. No httpx or httpcore line. The api's own log has had no Abliner call since activation (no payment, no reconcile lookup).
+- Note: 5.3 s for a balance call (TLS setup from Singapore included) is close to the 5 s connect limit that other calls keep; it passed, and connect is only the TCP/TLS phase. Worth watching in the cron log once reconcile makes lookups.
+- **Reconcile:** dry run as cron runs it: 1 healthy api container, `{"mode": "dry-run", "checked": 0, "outcomes": {}}`, exit 0. Cron runs at 01:20 and 01:30 on r16: `{"mode": "apply", "checked": 0, "outcomes": {}}`; freshness check **RECONCILE-OK**. Both crons present (reconcile and the IP purge).
+
+## 10. Rufiji run, equality and memory
+
+- Task `a12bc9e0…`, submitted 01:22:46 UTC; result `d9cab1c9…` v18; 258 s; 0 worker errors; 0 queued or running after.
+- **EQUAL to result version 10:** whole area 57,361 / 7,461; observed 2,236 / 337; Umwe 1,046 / 142, Ikwiriri 775 / 126, Mgomba 415 / 69, Mtunda 0 / 0; `flood_exposure` identical, timings aside.
+
+| Measure | r14 | r15 | **r16** |
+|---|---|---|---|
+| Run time | 258 s | 234 s | **258 s** |
+| Worker peak, `docker stats` (includes page cache) | 536 MiB | 580 MiB | **608 MiB** |
+| **Worker peak, cache-free (cgroup `memory.stat anon`)** | 491 MiB | 504 MiB | **472 MiB** |
+| Worker cgroup peak (`memory.current`, sampled); swap | 635 MiB; 59 MiB | 637 MiB; 51 MiB | 639 MiB; 89 MiB |
+| Limit hits during the run (`memory.events max`) | 846 | 873 | **496** |
+| OOM kills | 0 | 0 | **0** |
+| Worker idle before | 116 MiB | 114 MiB | 115 MiB |
+| Host lowest MemAvailable; host swap peak | 579 MB; 222 MB | 540 MB; 168 MB | 727 MB; 404 MB |
+
+The cache-free peak is within the r13–r15 range; no resize (only option 1 approved).
+
+## 11. Disk and cleanup
+
+- Free disk: 6,922,297,344 B before (22:48 UTC) → 6,914,904,064 B after the build → **6,818,516,992 B** (87 % used) after the cutover and the run. The artifacts base archive went to the workstation, not the server.
+- Nothing deleted on the server except the diag worker's one Redis key (by name). Held cleanup items untouched. No tmux sessions left.
+
+## 12. Deviations
+
+1. **Suites, first integration run:** started in tmux, so the compose client had a terminal and was stopped by SIGTTOU after the tests passed; OFF hit the 45-minute timeout (exit 124). Rerun with `run -T` and stdin `/dev/null`: all exit 0 (section 2). No code was changed.
+2. **Artifacts base archive** streamed to the workstation in step 2 instead of being written on the server (disk); the cutover took the incremental against its snapshot file.
+3. **r16 scripts never write `docker inspect` output with the environment** (State and Image only), because the environment now holds the Abliner values.
+4. **Connection test with logging:** `integrations.cli check` was run from stdin after `configure_logging()`, so the timed line could be checked (section 9). Backlog: let `integrations.cli` attach the client's line on stderr like `abliner.cli` does.
+5. **Smoke:** a first smoke attempt passed no arguments (a shell variable clash on the workstation); the scripts exited on argument parsing without calling the API. Rerun correctly.
+6. The webhook made-up-signature probe (section 8) is new in r16; it is rejected before any processing and writes no event row.
+
+## 13. Payments: what is waiting for the owner
+
+Payments stay **OFF**. Keys are loaded. The exact steps to turn customer payments on are in `docs/ABLINER_PAYMENTS_RELEASE_RECORD.md` §5.9 (prepared, not run). The open owner steps from §5.7 (reverse the TZS 500 test payment, delete the old "NOVAPAY" key, cancel the test organization's subscription) come first.

@@ -1,7 +1,7 @@
 # Abliner Mobile Money payments: release record
 
 Branch `feat/abliner-payments` (backend and frontend). Backend rebased on `main` `2f90ed0` (r12, tag `firris-science-2-r12`; see §4.4). Design: `docs/ABLINER_PAYMENTS_PLAN.md`.
-**Merged and deployed in r13 (2026-11-28), with every flag OFF; r14 followed; fix rounds r6–r6.2 deployed in r15 (2026-11-29), every flag OFF, Abliner key and webhook secret not yet entered.** The review's findings and fixes are in §4. Enabling, phase 1, is in §5.
+**Merged and deployed in r13 (2026-11-28), with every flag OFF; r14 followed; fix rounds r6–r6.2 deployed in r15 (2026-11-29). Abliner key and webhook secret loaded in api and worker (2026-11-29 12:52 UTC); the TZS 500 live test completed on 2026-11-29. r16 (2026-11-30, backend `1150e16`: deposit timeout 10/45/60 s, timed log line, race fix) deployed with payments OFF and the key and secret carried over unchanged (R16 record). `ABLINER_PAYMENTS_ENABLED` is still unset (OFF); the steps to turn it on are in §5.9.** The review's findings and fixes are in §4. Enabling, phase 1, is in §5.
 
 Ships switched off: `ABLINER_PAYMENTS_ENABLED=false`. Billing enforcement is unchanged.
 Secrets come only from the server environment (`ABLINER_API_KEY`, `ABLINER_WEBHOOK_SECRET`), set by the owner over SSH. No value appears in code, tests (placeholders `tsl_live_TEST…`, `whsec_TEST…`), logs, API responses or the console.
@@ -231,8 +231,8 @@ As documented: Idempotency-Key (stored per intent, one attempt); deposit signing
 | 9 | Check the values are loaded without printing them (§5.6); edge check: an empty POST to the webhook now answers `401 invalid_signature` (today `503 webhook_not_configured`) | Claude or owner (no secret needed) | **done**: api and worker key and secret set, prefixes OK (lengths 73 / 70), payments False; BFF and gateway 0 `ABLINER_` names; all healthy, 0 restarts; an empty POST now answers `401 invalid_timestamp` (the timestamp is checked before the signature; the plan said `invalid_signature`) |
 | 10 | `integrations.cli check` → Abliner `connected` (the first call to Abliner); console Test connection | Claude (CLI, with the owner's go); owner (console) | configuration only done (`check --no-test`: configured, nothing missing, enabled false); the live Test connection (first Abliner call) is left to the owner |
 | 11 | Install the reconcile cron (§3 step 6): dry run first, then the line; freshness check prints `RECONCILE-OK`. **Hard prerequisite**: Abliner retries a webhook only twice | Claude, with the owner's go | **done** 2026-11-29 12:56 UTC: line byte-equal to this record's; previous crontab in `nova-ops/crontab.before-reconcile`; dry run as cron runs it `checked 0`; first run 13:00 `{"mode": "apply", "checked": 0}`; `RECONCILE-OK` |
-| 12 | Live TZS 500 test on the test organization (§5.7): run `test-payment` and type the phone; approve on the phone | **owner only** (own phone, own admin e-mail) | open |
-| 13 | Check rows, audit and the two uncertain points (§5.7) | Claude | open |
+| 12 | Live TZS 500 test on the test organization (§5.7): run `test-payment` and type the phone; approve on the phone | **owner only** (own phone, own admin e-mail) | **done** 2026-11-29 19:05 UTC, reference `NOVA-6XMDMF75`: our POST timed out after the old 15 s read limit (`pending_unknown`), Abliner had created the deposit, the owner approved, the signed webhook settled it about 50 s later (200, about 0.1 s processing); reconcile then checked 0. Led to r16 (deposit read 45 s, total 60 s) |
+| 13 | Check rows, audit and the two uncertain points (§5.7) | Claude | **done in part** (read-only): intent `completed`, one test payment of 500 TZS (`mobile_money`), audit `abliner.test_payment` then `payment.record_test`, 0 credit-ledger rows; webhook `data.type` deposit, `data.id` a UUID, `customer_reference` matched. **Still open:** the deposit reply's id shape (not stored: the call timed out) and whether the webhook / `GET /transactions` carry `amount`, `amount_cents` or both (stored rows keep only the result; needs the staged probe, owner's go) |
 | 14 | Reverse the test payment in the console with a reason | **owner only** (platform admin) | open |
 | 15 | Delete the old API key "NOVAPAY" (created 5 Oct 2026) in the Abliner dashboard | **owner only** | open |
 | 16 | Remove the test organization (§5.7) | owner (console) | open |
@@ -554,6 +554,46 @@ The BFF and the gateway never get them. `ABLINER_PAYMENTS_ENABLED` is **not** se
    - the Subscription page fix is deployed (**done**, r15);
    - the NOVAREX backfill is redone (§5.4) (**done**, r15);
    - `ABLINER_PAYMENTS_ENABLED=true` (§3 step 9), on the owner's word.
+
+### 5.9 Turning customer payments on (prepared for r16, NOT run; owner only)
+
+**Before:** §5.7 "After a successful test" steps 1–3 done (or knowingly deferred by the owner); `integrations.cli check --name abliner` shows `connected`; the reconcile freshness check prints `RECONCILE-OK`; nobody is in the middle of a payment. Only the api is recreated (about 20–40 s of api downtime, analyses in the worker continue).
+
+**Tool:** `set_payments_flag.py` (copy in `docs/ops/`, not in any image), staged at `/home/deploy/nova-releases/billing-phase1-20261128/set_payments_flag.py`, mode 600, SHA-256 starting `7c2eb94366d64926`. It writes or removes only `ABLINER_PAYMENTS_ENABLED` in the api's environment in `compose.active.json`, keeps mode 600, first copies the file to `compose.active.json.before-payments-<on|off>-<UTC stamp>` (mode 600), writes through a temporary file and a rename, then checks that nothing else changed. It refuses if the file is not mode 600 or not yours, the running api/worker/bff images differ from the file, the key and secret are not both in api and worker, enforcement is not `false` or grace days are set anywhere, or the flag is in any service but the api. Names only; it never prints a value. Tested locally with placeholders (on, already on, off, already off, flag in the worker, enforcement on, no secrets, grace set, mode 644: all as expected; no value printed). `--check` on the server after r16: flag unset (off), key and secret present in api and worker, nothing written.
+
+**ON** (`ssh -t deploy@172.236.139.113`):
+1. ```
+   cd /home/deploy/nova-releases/billing-phase1-20261128
+   sha256sum set_payments_flag.py            # must start 7c2eb94366d64926
+   python3 set_payments_flag.py --check
+   python3 set_payments_flag.py --on
+   ```
+   Expect `OK: firris-2f1b2dc-api ABLINER_PAYMENTS_ENABLED is now on; file mode 600; copy of the previous file: …`.
+2. **Recreate the api only:**
+   ```
+   docker compose --project-name firris-release-2f1b2dc -f /home/deploy/nova-releases/firris-2f1b2dc/compose.active.json up -d --no-deps --wait --wait-timeout 300 firris-2f1b2dc-api
+   ```
+3. **Verify without printing any value:**
+   ```
+   docker exec firris-release-2f1b2dc-firris-2f1b2dc-api-1 python -c "from app.core.config import get_settings as g; s=g(); print('payments enabled', s.abliner_payments_enabled, '| key set', bool(s.abliner_api_key.get_secret_value()), '| secret set', bool(s.abliner_webhook_secret.get_secret_value()), '| enforcement', s.billing_enforcement_enabled, '| grace', s.billing_view_grace_days)"
+   for s in worker bff gateway; do echo "$s: $(docker exec firris-release-2f1b2dc-firris-2f1b2dc-$s-1 sh -c 'printenv | cut -d= -f1 | grep -c ^ABLINER_PAYMENTS_ENABLED')"; done
+   for s in api bff worker gateway; do docker inspect -f "$s {{.State.Health.Status}} restarts={{.RestartCount}}" firris-release-2f1b2dc-firris-2f1b2dc-$s-1; done
+   stat -c '%a' /home/deploy/nova-releases/firris-2f1b2dc/compose.active.json
+   ```
+   Expect `payments enabled True | key set True | secret set True | enforcement False | grace None`; worker, bff and gateway `0`; all healthy; `600`. Then in the console: Integrations → Abliner shows enabled; NOVAREX (Internal plan) still has nothing to buy (`internal_plan`).
+4. One real top-up yourself (§3 step 10), then announce.
+
+**OFF** (rollback, at any time):
+```
+cd /home/deploy/nova-releases/billing-phase1-20261128
+python3 set_payments_flag.py --off
+docker compose --project-name firris-release-2f1b2dc -f /home/deploy/nova-releases/firris-2f1b2dc/compose.active.json up -d --no-deps --wait --wait-timeout 300 firris-2f1b2dc-api
+```
+then step 3 again, expecting `payments enabled False`. Payments in flight still settle through webhooks and reconciliation. (Alternative: `install -m 600 compose.active.json.before-payments-on-<stamp> compose.active.json` in `firris-2f1b2dc/`, then the same api recreate.)
+
+**Never run** on the live stack: `docker compose config`, `docker inspect` without `-f`, `printenv` without `cut`, or `cat`/`less`/`grep` on `compose.active.json` or its copies: all would show secrets.
+
+**Next release after the flag is on:** the r16 candidate check refuses any `ABLINER_*` name except the key and secret. Before r17 its template must also allow exactly `ABLINER_PAYMENTS_ENABLED=true` in the api only (and carry it), or the release would refuse to build its candidate.
 
 ### 5.8 Phase 1 result (2026-11-28)
 
