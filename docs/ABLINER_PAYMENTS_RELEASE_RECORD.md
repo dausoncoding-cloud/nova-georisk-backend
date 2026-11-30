@@ -1,7 +1,7 @@
 # Abliner Mobile Money payments: release record
 
 Branch `feat/abliner-payments` (backend and frontend). Backend rebased on `main` `2f90ed0` (r12, tag `firris-science-2-r12`; see §4.4). Design: `docs/ABLINER_PAYMENTS_PLAN.md`.
-**Merged and deployed in r13 (2026-11-28), with every flag OFF; r14 followed; fix rounds r6–r6.2 deployed in r15 (2026-11-29). Abliner key and webhook secret loaded in api and worker (2026-11-29 12:52 UTC); the TZS 500 live test completed on 2026-11-29. r16 (2026-11-30, backend `1150e16`: deposit timeout 10/45/60 s, timed log line, race fix) deployed with payments OFF and the key and secret carried over unchanged (R16 record). `ABLINER_PAYMENTS_ENABLED` is still unset (OFF); the steps to turn it on are in §5.9.** The review's findings and fixes are in §4. Enabling, phase 1, is in §5.
+**Merged and deployed in r13 (2026-11-28), with every flag OFF; r14 followed; fix rounds r6–r6.2 deployed in r15 (2026-11-29); r16 (2026-11-30, backend `1150e16`: deposit timeout 10/45/60 s, timed log line, race fix). Abliner key and webhook secret loaded in api and worker (2026-11-29). Two TZS 500 live tests completed (2026-11-29 and 2026-11-30). **Customer payments turned ON by the owner on 2026-11-30** (`ABLINER_PAYMENTS_ENABLED=true` in the api only, compose written 10:08:38 UTC, api recreated 10:10:42 UTC); billing enforcement still OFF, grace days unset (§5.10).**
 
 Ships switched off: `ABLINER_PAYMENTS_ENABLED=false`. Billing enforcement is unchanged.
 Secrets come only from the server environment (`ABLINER_API_KEY`, `ABLINER_WEBHOOK_SECRET`), set by the owner over SSH. No value appears in code, tests (placeholders `tsl_live_TEST…`, `whsec_TEST…`), logs, API responses or the console.
@@ -232,7 +232,7 @@ As documented: Idempotency-Key (stored per intent, one attempt); deposit signing
 | 10 | `integrations.cli check` → Abliner `connected` (the first call to Abliner); console Test connection | Claude (CLI, with the owner's go); owner (console) | configuration only done (`check --no-test`: configured, nothing missing, enabled false); the live Test connection (first Abliner call) is left to the owner |
 | 11 | Install the reconcile cron (§3 step 6): dry run first, then the line; freshness check prints `RECONCILE-OK`. **Hard prerequisite**: Abliner retries a webhook only twice | Claude, with the owner's go | **done** 2026-11-29 12:56 UTC: line byte-equal to this record's; previous crontab in `nova-ops/crontab.before-reconcile`; dry run as cron runs it `checked 0`; first run 13:00 `{"mode": "apply", "checked": 0}`; `RECONCILE-OK` |
 | 12 | Live TZS 500 test on the test organization (§5.7): run `test-payment` and type the phone; approve on the phone | **owner only** (own phone, own admin e-mail) | **done** 2026-11-29 19:05 UTC, reference `NOVA-6XMDMF75`: our POST timed out after the old 15 s read limit (`pending_unknown`), Abliner had created the deposit, the owner approved, the signed webhook settled it about 50 s later (200, about 0.1 s processing); reconcile then checked 0. Led to r16 (deposit read 45 s, total 60 s) |
-| 13 | Check rows, audit and the two uncertain points (§5.7) | Claude | **done in part** (read-only): intent `completed`, one test payment of 500 TZS (`mobile_money`), audit `abliner.test_payment` then `payment.record_test`, 0 credit-ledger rows; webhook `data.type` deposit, `data.id` a UUID, `customer_reference` matched. **Still open:** the deposit reply's id shape (not stored: the call timed out) and whether the webhook / `GET /transactions` carry `amount`, `amount_cents` or both (stored rows keep only the result; needs the staged probe, owner's go) |
+| 13 | Check rows, audit and the two uncertain points (§5.7) | Claude | **done** (2026-11-30): both points settled by the two live tests, see §5.10 |
 | 14 | Reverse the test payment in the console with a reason | **owner only** (platform admin) | open |
 | 15 | Delete the old API key "NOVAPAY" (created 5 Oct 2026) in the Abliner dashboard | **owner only** | open |
 | 16 | Remove the test organization (§5.7) | owner (console) | open |
@@ -594,6 +594,31 @@ then step 3 again, expecting `payments enabled False`. Payments in flight still 
 **Never run** on the live stack: `docker compose config`, `docker inspect` without `-f`, `printenv` without `cut`, or `cat`/`less`/`grep` on `compose.active.json` or its copies: all would show secrets.
 
 **Next release after the flag is on:** the r16 candidate check refuses any `ABLINER_*` name except the key and secret. Before r17 its template must also allow exactly `ABLINER_PAYMENTS_ENABLED=true` in the api only (and carry it), or the release would refuse to build its candidate.
+
+### 5.10 Live values confirmed and payments turned on (2026-11-30)
+
+**Abliner's live values, confirmed by the two TZS 500 tests** (references `NOVA-6XMDMF75`, 2026-11-29 19:05 UTC, and a second one on 2026-11-30 09:55 UTC; the GET and `amount_cents` facts come from the owner's run of the staged read-only probe):
+
+| Point | Live value |
+|---|---|
+| `data.type` | `deposit` (both events settled; any other type would have gone to review) |
+| `data.id` | a UUID (not `tx_…`), **equal** in the deposit reply, the webhook and `GET /transactions` (second test: stored reply id = webhook id) |
+| Amount | `amount` 500 and `amount_cents` 50000: cents are 100 × the amount, so r6's "one amount rule" holds (both present, they agree) |
+| `customer_reference` | ours (`NOVA-…`); no other transaction carries it, so the reconcile lookup by reference is unambiguous |
+| First test | our POST /deposits timed out at the old 15 s read limit → `pending_unknown`; Abliner had created the deposit; the signed webhook settled it 1.6 s after Abliner's completion time (the `pending_unknown` path works) |
+| Second test (r16 timeouts) | POST /deposits returned **201 in about 14 s** with status `pending`; the webhook settled it about 1.5 s after completion (completed 09:56:40.7, received 09:56:42.3 UTC) |
+| Abliner's API speed | slow: `GET /balance` took about 5.3 s (5,287 ms and 5,352 ms in two checks), TLS setup from Singapore included; the deposit answers after the mobile network accepts the push (14 s; over 15 s in the first test) |
+
+Both tests: one test payment of 500 TZS each, 0 credit-ledger rows, audit `abliner.test_payment` then `payment.record_test`. Neither test payment is reversed yet and the test organization's subscription is still active (owner's §5.7 steps 1 and 3, open at 10:15 UTC).
+
+**Payments ON (§5.9, run by the owner):** `set_payments_flag.py --on` wrote `compose.active.json` at 10:08:38 UTC (copy `compose.active.json.before-payments-on-20261130T100838Z`, mode 600, on the server only); the api alone was recreated at 10:10:42 UTC. Verified read-only afterwards (10:13–10:15 UTC):
+- api: `ABLINER_PAYMENTS_ENABLED=true`, payments True; worker, bff and gateway unchanged (not restarted, no flag); all four healthy, 0 restarts; the file is mode 600 and differs from the r16 candidate only by that one name in the api; key (73) and secret (70) in api and worker; enforcement False; grace None.
+- Webhook: GET 403; empty POST 401 `invalid_timestamp`; wrong signature 401 `invalid_signature`.
+- NOVAREX (Internal plan): offers `enabled: true` but both `internal_plan`, 0 purchasable; starting a payment answers **409 `internal_plan`**, refused before any intent is created or Abliner is called. No organization has a purchasable plan today (both are on `frris_wrris.internal`), so no one can pay yet; a customer needs a priced plan (`offer`) and an owner or admin (`_require_billing_role`).
+- `integrations.cli check --name abliner`: `connected`, `enabled: true`. Reconcile: `RECONCILE-OK`, 0 `FAILED` lines.
+- Payment intents: only the two test intents, both `completed`, no customer intents.
+
+**Rollback:** `set_payments_flag.py --off`, then recreate the api only (§5.9 OFF block).
 
 ### 5.8 Phase 1 result (2026-11-28)
 
